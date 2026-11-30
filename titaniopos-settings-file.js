@@ -53,8 +53,10 @@ const DEFAULT_FISCAL = {
   // Controla si el server Python arranca con la app. OFF por defecto para
   // no afectar rendimiento en PCs viejas que no usan facturación fiscal.
   serverEnabled: false,
-  // Código de barras en la factura fiscal HKA80 (autopago). OFF por defecto.
-  printBarcode: false,
+  // Código de barras en la factura fiscal HKA80. ON por defecto.
+  printBarcode: true,
+  // Marca de migración única para activar el código de barras en cajas existentes.
+  barcodeDefaultMigrated: true,
   // Comando exacto del código de barras. Formato HKA80 validado:
   // 'j<tipo><posición><texto>{code}' (tipo 2=CODE128, posición 0=cuerpo 1=pie,
   // texto 0=sin número 1=con número). {code} = número de orden.
@@ -246,9 +248,17 @@ function normalizeLabelPrinter(raw) {
 }
 
 function normalizeFiscal(raw) {
-  const base = { ...DEFAULT_FISCAL, ...(raw || {}) };
+  const input = raw && typeof raw === 'object' ? raw : {};
+  const base = { ...DEFAULT_FISCAL, ...input };
+  // Migración idempotente de una sola vez: cajas existentes con el viejo default
+  // printBarcode: false pasan a true al actualizar; si después alguien lo apaga
+  // manualmente (barcodeDefaultMigrated === true), se respeta.
+  const alreadyMigrated = input.barcodeDefaultMigrated === true;
+  const printBarcode = alreadyMigrated ? base.printBarcode !== false : true;
   return {
     ...base,
+    printBarcode,
+    barcodeDefaultMigrated: true,
     ecommerceChannelLine: Boolean(base.ecommerceChannelLine),
   };
 }

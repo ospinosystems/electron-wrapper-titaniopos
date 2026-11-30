@@ -218,18 +218,68 @@ const savePrintShareConfig = (app, partial) => {
   return s.printShare;
 };
 
-function getLanIps() {
-  const out = [];
-  const nets = os.networkInterfaces();
+// Interfaces virtuales/VPN/túnel cuyas IPs NO deben ganar a una LAN física real.
+const VIRTUAL_IFACE_RE = /cloudflare|warp|tailscale|vethernet|hyper-v|wsl|virtual|vmware|vbox|virtualbox|zerotier|wireguard|openvpn|\btun\d*|\btap\d*|hamachi|radmin|nordlynx|utun|docker|br-|veth/i;
+
+function parseIpv4Octets(ip) {
+  const clean = cleanIp(ip);
+  if (!clean) return null;
+  const parts = clean.split('.').map(Number);
+  if (parts.length !== 4 || parts.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) return null;
+  return parts;
+}
+
+function isVirtualInterfaceName(ifaceName) {
+  return Boolean(ifaceName && VIRTUAL_IFACE_RE.test(String(ifaceName)));
+}
+
+function ipPriorityTier(ip, ifaceName = '') {
+  const octets = parseIpv4Octets(ip);
+  if (!octets) return 9; // hostname / NetBIOS
+  if (octets[0] === 169 && octets[1] === 254) return 6; // APIPA link-local
+  if (octets[0] === 100 && octets[1] >= 64 && octets[1] <= 127) return 5; // CGNAT / Tailscale
+  const isVirtualSubnet = octets[0] === 172 && octets[1] >= 16 && octets[1] <= 31;
+  if (isVirtualInterfaceName(ifaceName) || isVirtualSubnet) return 4; // WARP 172.16.0.2, vEthernet, VPN
+  if (octets[0] === 192 && octets[1] === 168) return 0; // LAN privada 192.168.x.x
+  if (octets[0] === 10) return 1; // LAN privada 10.x.x.x
+  return 2; // Otras IPv4 en interfaz física
+}
+
+function prioritizeIps(ips) {
+  const seen = new Set();
+  const entries = [];
+  for (const raw of ips || []) {
+    const s = String(raw || '').trim();
+    if (!s) continue;
+    const key = s.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    entries.push({ ip: s, tier: ipPriorityTier(s), index: entries.length });
+  }
+  entries.sort((a, b) => a.tier - b.tier || a.index - b.index);
+  return entries.map((e) => e.ip);
+}
+
+function getLanIps(networkInterfaces = os.networkInterfaces()) {
+  const entries = [];
+  const seen = new Set();
+  const nets = networkInterfaces || {};
   for (const name of Object.keys(nets)) {
     for (const net of nets[name] || []) {
       // 169.254.* = link-local (APIPA), no sirve para configurar otra caja.
       if (net.family === 'IPv4' && !net.internal && !net.address.startsWith('169.254.')) {
-        out.push(net.address);
+        if (seen.has(net.address)) continue;
+        seen.add(net.address);
+        entries.push({
+          ip: net.address,
+          tier: ipPriorityTier(net.address, name),
+          index: entries.length,
+        });
       }
     }
   }
-  return out;
+  entries.sort((a, b) => a.tier - b.tier || a.index - b.index);
+  return entries.map((e) => e.ip);
 }
 
 function parseFiscalPort(serverUrl) {
@@ -406,24 +456,62 @@ function cleanIp(addr) {
  * sin imprimir hasta que alguien escribiera la IP a mano — y al hacerlo perdía
  * el nombre estable, que es el que sobrevive al DHCP.
  */
-function hostCandidates(cfg) {
+function buildOrderedHostCandidates(cfg, { includePreferred = false } = {}) {
+  if (!cfg) return [];
   const out = [];
   const push = (v) => {
     const s = String(v || '').trim();
     if (!s || out.some((x) => x.toLowerCase() === s.toLowerCase())) return;
     out.push(s);
   };
-  push(sessionGoodHost.get(hostKey(cfg)));
-  push(cfg.hostIp);
-  push(cfg.hostLastIp);
+  const prioritizedIps = prioritizeIps([
+    cfg.hostLastIp,
+    ...(parseIpv4Octets(cfg.hostIp) ? [cfg.hostIp] : []),
+    ...(cfg.hostIps || []),
+  ]);
+  const sessionHost = sessionGoodHost.get(hostKey(cfg));
+  const isNonVirtual = (h) => {
+    if (!h) return false;
+    const tier = ipPriorityTier(h);
+    return tier <= 2 || tier === 9;
+  };
+
+  if (sessionHost && ipPriorityTier(sessionHost) <= 2) push(sessionHost);
+  for (const ip of prioritizedIps) {
+    if (ipPriorityTier(ip) <= 2) push(ip);
+  }
+  if (isNonVirtual(sessionHost)) push(sessionHost);
+  if (includePreferred) {
+    const pref = preferredHost(cfg);
+    if (isNonVirtual(pref)) push(pref);
+  }
+  if (isNonVirtual(cfg.hostIp)) push(cfg.hostIp);
   push(cfg.hostName);
-  for (const ip of cfg.hostIps || []) push(ip);
+  for (const ip of prioritizedIps) push(ip);
+  push(sessionHost);
+  push(cfg.hostIp);
   return out;
+}
+
+function hostCandidates(cfg) {
+  return buildOrderedHostCandidates(cfg, { includePreferred: false });
+}
+
+/**
+ * Candidatos de red para peticiones fiscales hacia la anfitriona:
+ * IPs LAN privadas reales primero, luego preferredHost() (NetBIOS/hostname),
+ * y al final IPs virtuales/VPN/WARP como último respaldo.
+ */
+function fiscalHostCandidates(cfg) {
+  return buildOrderedHostCandidates(cfg, { includePreferred: true });
 }
 
 /** Dirección con más chance de responder ahora mismo (para la URL del fiscal). */
 function preferredHost(cfg) {
-  return sessionGoodHost.get(hostKey(cfg)) || cfg.hostLastIp || cfg.hostIp;
+  const sessionHost = sessionGoodHost.get(hostKey(cfg));
+  if (sessionHost) return sessionHost;
+  if (cfg.hostLastIp && ipPriorityTier(cfg.hostLastIp) <= 2) return cfg.hostLastIp;
+  return cfg.hostIp || cfg.hostLastIp;
 }
 
 /**
@@ -474,7 +562,7 @@ function captureHostIdentity(cfg, data, persist) {
   const name = String(data.hostname || '').trim();
   if (name && name !== cfg.hostName) patch.hostName = name;
   if (Array.isArray(data.ips)) {
-    const ips = data.ips.map((x) => String(x || '').trim()).filter(Boolean).slice(0, 8);
+    const ips = prioritizeIps(data.ips).slice(0, 8);
     if (ips.length && JSON.stringify(ips) !== JSON.stringify(cfg.hostIps || [])) patch.hostIps = ips;
   }
   if (Object.keys(patch).length) patchHostLearned(cfg, patch);
@@ -935,10 +1023,18 @@ function getRemoteFiscalTarget(app) {
     (mem && mem.port) ||
     (cfg.hostFiscal && cfg.hostFiscal.port) ||
     3005;
-  // La dirección que respondió (o la última IP conocida): el Flask de la
-  // anfitriona vive en la misma máquina que su servidor de compartir.
-  const host = preferredHost(fiscalHost);
-  return { url: `http://${host}:${port}`, hostIp: host };
+  // IPs LAN reales primero, luego preferredHost() (NetBIOS/hostname), y al final
+  // IPs virtuales/WARP como último respaldo.
+  const candidates = fiscalHostCandidates(fiscalHost);
+  const host = candidates[0] || preferredHost(fiscalHost);
+  return { url: `http://${host}:${port}`, hostIp: host, candidates, cfg: fiscalHost };
+}
+
+function rememberFiscalHostSuccess(app, host, remoteAddress) {
+  const cfg = loadPrintShareConfig(app);
+  const fiscalHost = cfg.hosts.fiscal;
+  if (!fiscalHost) return;
+  rememberGoodHost(fiscalHost, host, remoteAddress, true);
 }
 
 /** Snapshot en memoria, solo si es de ESTA anfitriona. */
@@ -1255,5 +1351,13 @@ module.exports = {
   getRemoteLabelParams,
   getRemoteFiscalTarget,
   getRemoteFiscalParams,
+  rememberFiscalHostSuccess,
   getShareStatus,
+  getLanIps,
+  prioritizeIps,
+  ipPriorityTier,
+  isVirtualInterfaceName,
+  hostCandidates,
+  fiscalHostCandidates,
+  preferredHost,
 };
