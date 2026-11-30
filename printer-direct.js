@@ -202,6 +202,14 @@ async function printWithDirect(app, printerName, textContent) {
         const err = new Error('La impresora no responde (apagada, sin papel o desconectada)');
         err.timedOut = true;
         reject(err);
+      } else if (out.startsWith('FAILED')) {
+        // El helper corrio y Windows rechazo el ticket (impresora inexistente o
+        // sin puerto). El fallback ESC/POS llama a la misma API de winspool y
+        // fallaria igual (o lo bloquea el antivirus): se marca para no repetirlo.
+        console.log('❌ [DIRECT] Print rejected by the spooler:', out, stderr);
+        const err = new Error('No se pudo imprimir el ticket: la impresora no está disponible');
+        err.spoolerRejected = true;
+        reject(err);
       } else {
         console.log('❌ [DIRECT] Print failed:', out, stderr);
         reject(new Error(out || stderr || 'Direct print failed'));

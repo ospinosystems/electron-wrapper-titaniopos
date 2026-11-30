@@ -27,8 +27,12 @@ const PILOT = [
   { store: 'anaco2', host: 'caja2' },
 ];
 
-/** true = encender en toda la flota (desde 1.0.260, a pedido del usuario). */
-const PILOT_ALL = true;
+/**
+ * true = encender en toda la flota. Volvió a false en 1.0.263: el modo directo
+ * se retiró (ver bin/printer-direct-mode.ps1). Los scripts SYSTEM ya no miran
+ * la bandera; esto solo deja de escribirla.
+ */
+const PILOT_ALL = false;
 
 const FLEET_PREFIX = 'all:';
 

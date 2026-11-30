@@ -107,6 +107,11 @@ async function printWithConfiguredPrinter(app, content) {
         // y se quedaria esperando otros 15 s. Fallar ya, con mensaje claro.
         return { success: false, error: directErr.message, timedOut: true };
       }
+      if (directErr.spoolerRejected) {
+        // Windows ya rechazo el ticket: el fallback por PowerShell usa la misma
+        // API, fallaria igual y su error (CLIXML) llega entero al cajero.
+        return { success: false, error: directErr.message };
+      }
       console.warn('⚠️ [PRINT] Direct method failed, falling back to ESC/POS:', directErr.message);
       result = await printerMethods.printWithESCPOS(
         app,

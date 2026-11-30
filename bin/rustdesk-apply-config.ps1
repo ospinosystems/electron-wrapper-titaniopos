@@ -376,11 +376,8 @@ try {
   Write-Output "DIAG written service=$($diag.service) tomlId=$($diag.tomlId) getId=$($diag.getId)"
 } catch { Write-Output "DIAG error: $($_.Exception.Message)" }
 
-# 5) Tickera en modo directo (ver printer-direct-mode.ps1). Esta tarea corre
-# elevada/SYSTEM en cada arranque, inicio de sesion y cada 2 h: se reaplica por
-# si un driver reinstalado o alguien en Propiedades lo quito. SIN -CleanSpool:
-# esto corre en horario de venta y no debe tocar la cola ni detener el spooler
-# (eso solo lo hace el instalador, post-cierre).
+# 5) Tickera en modo NORMAL (ver printer-direct-mode.ps1: el modo directo se
+# retiró en 1.0.263). Si alguna sigue en directo, vuelve al modo normal.
 try {
   $pdm = Join-Path $PSScriptRoot 'printer-direct-mode.ps1'
   if (Test-Path $pdm) {
@@ -388,11 +385,11 @@ try {
   }
 } catch { Write-Output "PRINTER error: $($_.Exception.Message)" }
 
-# 6) Vigilante de la cola de la tickera (ver printer-queue-watchdog.ps1): tarea
-# SYSTEM propia que corre CADA MINUTO y destraba la cola cuando un ticket queda
-# huérfano en modo directo. Esta tarea (cada 2 h) es demasiado lenta para eso.
-# Se re-registra en cada pasada: así apunta siempre a la ruta de la versión
-# instalada y sobrevive a que alguien la borre. Sin directo, el vigilante no hace nada.
+# 6) Vigilante de la tickera (ver printer-queue-watchdog.ps1): tarea SYSTEM
+# propia que corre CADA MINUTO. Desde 1.0.263 devuelve al modo normal la
+# tickera que siga en directo y borra los tickets viejos de la cola (la pila
+# tras un apagón). Se re-registra en cada pasada: así apunta siempre a la ruta
+# de la versión instalada y sobrevive a que alguien la borre.
 try {
   $wd = Join-Path $PSScriptRoot 'printer-queue-watchdog.ps1'
   if (Test-Path $wd) {
