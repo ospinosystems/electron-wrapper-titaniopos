@@ -549,22 +549,29 @@ class Tfhka:
             finally:
                 self.close()
 
-    def send_cmd(self, cmd, _keep_open=False):
+    def send_cmd(self, cmd, _keep_open=False, retries=None, timeout=None):
         """SendCmd: envia comando y espera ACK. Reintenta en NAK/timeout.
 
         Devuelve True si la impresora confirmo (ACK).
+        El comando post-cierre '199' (corte/fin de cola) se limita a un solo
+        intento rapido para no retener _SERIAL_LOCK ~40s bloqueando /fiscal/status.
         """
         own = not _keep_open
+        is_tail_cut = str(cmd).strip() == "199"
+        if retries is None:
+            retries = 0 if is_tail_cut else self.retry_attempts
+        if timeout is None and is_tail_cut:
+            timeout = min(float(self.timeout), 2.0)
         with _SERIAL_LOCK:
             if own and not self.open():
                 return False
             try:
                 packet = self._build_packet(cmd)
-                resp = self._write_and_read(packet)
+                resp = self._write_and_read(packet, timeout=timeout)
                 attempt = 0
-                while ((not resp or resp[0] == NAK) and attempt < self.retry_attempts):
+                while ((not resp or resp[0] == NAK) and attempt < retries):
                     time.sleep(self.retry_interval)
-                    resp = self._write_and_read(packet)
+                    resp = self._write_and_read(packet, timeout=timeout)
                     attempt += 1
                 return len(resp) == 1 and resp[0] == ACK
             finally:
@@ -720,7 +727,13 @@ class Tfhka:
                     line = str(line).rstrip('\r\n')
                     if not line.strip():
                         continue
-                    ok = self.send_cmd(line, _keep_open=True)
+                    is_tail_cut = cierre_ack and line.strip() == "199"
+                    ok = self.send_cmd(
+                        line,
+                        _keep_open=True,
+                        retries=0 if is_tail_cut else None,
+                        timeout=min(float(self.timeout), 2.0) if is_tail_cut else None,
+                    )
                     enviadas.append({"line": line, "ok": ok})
                     es_cierre = len(line) == 3 and line[0] == '1' and line[1:].isdigit()
                     if not ok:

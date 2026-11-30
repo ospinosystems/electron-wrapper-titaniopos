@@ -16,21 +16,23 @@ const {
   readSettings,
   writeSettings,
   normalizeFiscal,
+  DEFAULT_FISCAL,
   getSettingsPath,
   readFiscalResponsesFile,
   writeFiscalResponsesFile,
 } = require('./titaniopos-settings-file');
 
-// Configuración por defecto
-const DEFAULT_FISCAL_CONFIG = {
-  enabled: false,
-  fiscalMode: false,
-  comPort: 'COM1',
-  serverUrl: 'http://localhost:3000',
-  storeCode: '',
-  cashRegisterNumber: '',
-  lastConfigUpdate: '',
-};
+const DEFAULT_CONNECT_TIMEOUT_MS = 3000;
+const DEFAULT_REQUEST_TIMEOUT_MS = 30000;
+const UNREACHABLE_CODES = new Set([
+  'ENOTFOUND', 'EAI_AGAIN', 'EAI_FAIL', 'EAI_NONAME', 'EAI_NODATA',
+  'ECONNREFUSED', 'EHOSTUNREACH', 'ENETUNREACH', 'EHOSTDOWN', 'ETIMEDOUT',
+  'EADDRNOTAVAIL', 'ECONNTIMEOUT',
+]);
+let fiscalAppRef = null;
+
+// Configuración por defecto (fallback si readSettings falla)
+const DEFAULT_FISCAL_CONFIG = { ...DEFAULT_FISCAL };
 
 // Cargar configuración fiscal (sección fiscal del JSON unificado)
 const loadFiscalConfig = (app) => {
@@ -67,6 +69,9 @@ const resolveFiscalConfig = async (app, { refreshRemote = false } = {}) => {
     config.enabled = true;
     config.serverUrl = remote.url;
     config.remoteShared = true;
+    config.remoteFiscalCandidates = Array.isArray(remote.candidates) && remote.candidates.length
+      ? remote.candidates
+      : [remote.hostIp];
     return config;
   } catch (e) {
     console.warn('[FISCAL] print-share no disponible:', e.message);
@@ -79,7 +84,7 @@ const saveFiscalConfig = (app, config) => {
   try {
     const s = readSettings(app);
     // Flags informativos de impresión en red: nunca se persisten en el JSON.
-    const { remoteFiscalActive, remoteFiscalUrl, remoteShared, ...clean } = config || {};
+    const { remoteFiscalActive, remoteFiscalUrl, remoteShared, remoteFiscalCandidates, ...clean } = config || {};
     s.fiscal = normalizeFiscal({ ...s.fiscal, ...clean });
     writeSettings(app, s);
     console.log('[FISCAL] Config saved (unified):', getSettingsPath(app));
@@ -110,63 +115,179 @@ const saveFiscalResponses = (app, responses) => {
   }
 };
 
-// Hacer petición HTTP al servidor fiscal
-const makeFiscalRequest = (url, method, data) => {
+const isUnreachableError = (error) => Boolean(error && UNREACHABLE_CODES.has(error.code));
+
+const buildFiscalCandidateHosts = (primaryHost, extraCandidates = []) => {
+  const normalizeHost = (h) => {
+    const s = String(h || '').trim();
+    if (!s) return '';
+    return s.toLowerCase() === 'localhost' ? '127.0.0.1' : s;
+  };
+  const primary = normalizeHost(primaryHost);
+  if (!primary) return [];
+  if (primary === '127.0.0.1' || primary === '::1') return [primary];
+
+  const { ipPriorityTier, prioritizeIps } = require('./print-share');
+  const rawList = [];
+  const pushUnique = (v) => {
+    const h = normalizeHost(v);
+    if (!h || rawList.some((x) => x.toLowerCase() === h.toLowerCase())) return;
+    rawList.push(h);
+  };
+  for (const c of extraCandidates || []) pushUnique(c);
+  pushUnique(primary);
+
+  const realLan = [];
+  const hostnames = [];
+  const virtualOrOtherIps = [];
+  for (const h of rawList) {
+    const tier = ipPriorityTier(h);
+    if (tier <= 2) realLan.push(h);
+    else if (tier === 9) hostnames.push(h);
+    else virtualOrOtherIps.push(h);
+  }
+  return [
+    ...prioritizeIps(realLan),
+    ...hostnames,
+    ...prioritizeIps(virtualOrOtherIps),
+  ];
+};
+
+const singleFiscalHttpRequest = ({ hostname, port, path, method, data, timeoutMs, connectTimeoutMs, requestFn }) => {
   return new Promise((resolve, reject) => {
-    const urlObj = new URL(url);
-    
-    // Forzar IPv4: reemplazar 'localhost' por '127.0.0.1' para evitar ::1 (IPv6)
-    let hostname = urlObj.hostname;
-    if (hostname === 'localhost') {
-      hostname = '127.0.0.1';
-    }
-    
+    const payload = data ? JSON.stringify(data) : null;
     const options = {
-      hostname: hostname,
-      port: urlObj.port || 3000,
-      path: urlObj.pathname,
-      method: method,
+      hostname,
+      port,
+      path,
+      method,
       headers: {
         'Content-Type': 'application/json',
+        ...(payload ? { 'Content-Length': Buffer.byteLength(payload) } : {}),
       },
-      timeout: 30000, // 30 segundos
+      timeout: timeoutMs,
     };
-    
-    console.log(`[FISCAL] ${method} ${hostname}:${options.port}${options.path}`);
 
-    const req = http.request(options, (res) => {
+    console.log(`[FISCAL] ${method} ${hostname}:${port}${path}`);
+
+    let connectTimer = null;
+    const clearConnectTimer = () => {
+      if (connectTimer) {
+        clearTimeout(connectTimer);
+        connectTimer = null;
+      }
+    };
+
+    const req = (requestFn || http.request)(options, (res) => {
+      const remoteAddress = res.socket && res.socket.remoteAddress ? String(res.socket.remoteAddress) : '';
       let responseData = '';
-      
+
       res.on('data', (chunk) => {
         responseData += chunk;
       });
-      
+
       res.on('end', () => {
         try {
           const jsonResponse = JSON.parse(responseData);
-          resolve({ statusCode: res.statusCode, data: jsonResponse });
+          resolve({ statusCode: res.statusCode, data: jsonResponse, remoteAddress });
         } catch (e) {
-          resolve({ statusCode: res.statusCode, data: responseData });
+          resolve({ statusCode: res.statusCode, data: responseData, remoteAddress });
         }
       });
     });
 
+    if (connectTimeoutMs) {
+      connectTimer = setTimeout(() => {
+        const err = new Error(`Sin conexión con ${hostname}:${port} en ${Math.round(connectTimeoutMs / 1000)}s`);
+        err.code = 'ECONNTIMEOUT';
+        req.destroy(err);
+      }, connectTimeoutMs);
+      req.on('socket', (socket) => {
+        if (socket.connecting === false) clearConnectTimer();
+        else socket.once('connect', clearConnectTimer);
+      });
+    }
+
     req.on('error', (error) => {
+      clearConnectTimer();
       console.error('[FISCAL] Request error:', error.message);
       reject(error);
     });
 
     req.on('timeout', () => {
-      req.destroy();
-      reject(new Error('Request timeout'));
+      clearConnectTimer();
+      req.destroy(new Error('Request timeout'));
     });
 
-    if (data) {
-      req.write(JSON.stringify(data));
+    req.on('close', clearConnectTimer);
+
+    if (payload) {
+      req.write(payload);
     }
-    
+
     req.end();
   });
+};
+
+// Hacer petición HTTP al servidor fiscal con fallback rápido entre IPs LAN y hostname
+const makeFiscalRequest = async (url, method, data, options = {}) => {
+  const urlObj = new URL(url);
+  const port = urlObj.port || 3000;
+  const reqPath = `${urlObj.pathname}${urlObj.search || ''}`;
+  const timeoutMs = options.timeoutMs || DEFAULT_REQUEST_TIMEOUT_MS;
+  const connectTimeoutMs = options.connectTimeoutMs !== undefined ? options.connectTimeoutMs : DEFAULT_CONNECT_TIMEOUT_MS;
+  const isIdempotent = method === 'GET' || options.idempotent === true;
+
+  let extraCandidates = Array.isArray(options.candidates) ? options.candidates : null;
+  if (!extraCandidates && fiscalAppRef) {
+    try {
+      const remote = require('./print-share').getRemoteFiscalTarget(fiscalAppRef);
+      if (remote && Array.isArray(remote.candidates)) {
+        extraCandidates = remote.candidates;
+      }
+    } catch { /* print-share opcional */ }
+  }
+
+  const hosts = buildFiscalCandidateHosts(urlObj.hostname, extraCandidates || []);
+  let lastErr = null;
+  const tried = [];
+
+  for (let i = 0; i < hosts.length; i++) {
+    const hostname = hosts[i];
+    tried.push(hostname);
+    try {
+      const res = await singleFiscalHttpRequest({
+        hostname,
+        port,
+        path: reqPath,
+        method,
+        data,
+        timeoutMs,
+        connectTimeoutMs,
+        requestFn: options.requestFn,
+      });
+      if (typeof options.onHostSuccess === 'function') {
+        options.onHostSuccess(hostname, res.remoteAddress);
+      } else if (fiscalAppRef && hostname !== '127.0.0.1' && hostname !== '::1') {
+        try {
+          require('./print-share').rememberFiscalHostSuccess(fiscalAppRef, hostname, res.remoteAddress);
+        } catch { /* opcional */ }
+      }
+      return { statusCode: res.statusCode, data: res.data, via: hostname };
+    } catch (error) {
+      lastErr = error;
+      const canRetry = (isIdempotent || isUnreachableError(error)) && i < hosts.length - 1;
+      if (canRetry) {
+        console.warn(`[FISCAL] ${hostname}:${port} no responde (${error.code || error.message}); probando siguiente candidato`);
+        continue;
+      }
+      break;
+    }
+  }
+
+  const finalErr = lastErr || new Error('Sin respuesta del servidor fiscal');
+  finalErr.tried = tried;
+  throw finalErr;
 };
 
 // Verificar conexión con servidor fiscal
@@ -919,6 +1040,7 @@ const generateCreditNoteContent = (creditNoteData, formatOpts = null) => {
 
 // Registrar handlers IPC
 const registerFiscalHandlers = (app) => {
+  fiscalAppRef = app;
   console.log('[FISCAL] Registering handlers...');
 
   // Obtener configuración fiscal
@@ -952,7 +1074,7 @@ const registerFiscalHandlers = (app) => {
         lastConfigUpdate: new Date().toISOString() 
       };
       const saved = saveFiscalConfig(app, newConfig);
-      return { success: saved, config: newConfig };
+      return { success: saved, config: saved ? loadFiscalConfig(app) : newConfig };
     } catch (error) {
       return { success: false, error: error.message };
     }
@@ -1639,10 +1761,18 @@ const registerFiscalHandlers = (app) => {
 
 module.exports = {
   registerFiscalHandlers,
-  // Builders puros expuestos para pruebas (no tocan IPC ni disco).
+  // Builders y helpers puros expuestos para pruebas (no tocan IPC ni disco).
   buildCloseLines,
   buildEcommerceCommentLines,
   generateFiscalContent,
   generateCreditNoteContent,
   sendFiscalInvoice,
+  makeFiscalRequest,
+  buildFiscalCandidateHosts,
+  isUnreachableError,
+  loadFiscalConfig,
+  saveFiscalConfig,
+  resolveFiscalConfig,
+  DEFAULT_CONNECT_TIMEOUT_MS,
+  DEFAULT_REQUEST_TIMEOUT_MS,
 };
