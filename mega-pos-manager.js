@@ -425,30 +425,36 @@ const applyVposUniversalActivation = (runtimeDir) => {
 };
 
 /**
- * Config del pinpad Verifone P200 (ENGAGE por USB) validada en la certificación
- * de Megasoft. Esquema de VPOS 3.16.0: la marca, el tipo de puerto y la
- * encriptación de data sensible ahora viven en [pinpad] (por el soporte
- * multi-marca Verifone/Morefun); el modelo y los comandos siguen en
- * [pinpad-verifone]. En 3.15.x todo iba en [pinpad-verifone].
- * Idempotente: actualiza las claves si la sección existe, o la agrega si falta.
+ * Config del pinpad Verifone validada en Megasoft. Esquema de VPOS 3.16.0:
+ * la marca, el tipo de puerto y la encriptación de data sensible ahora viven en
+ * [pinpad] (por el soporte multi-marca Verifone/Morefun); el modelo y los
+ * comandos siguen en [pinpad-verifone], y el driver serial en
+ * [driverComunicacionSerial]. En 3.15.x todo iba en [pinpad-verifone].
+ * Por defecto mantiene ENGAGE/DUKPT (comandosNuevos=1, dataSensibleEncriptada=1);
+ * cada caja puede ajustarlo (p. ej. Banesco: comandosNuevos=0, TRIPLEDES,
+ * dataSensibleEncriptada=0).
  */
-const PINPAD_SECTIONS = {
-  pinpad: {
-    marca: 'VERIFONE',
-    tipoPuerto: 'USB',
-    dataSensibleEncriptada: '1',
-  },
-  // Valores ajustados a mano en pruebas del 2026-07-06 (incluye las claves
-  // estilo 3.15 puerto/dataSensibleEncriptada, que la 3.16 tolera): se aplican
-  // SIEMPRE aquí para que sobrevivan a la recopia del runtime.
-  'pinpad-verifone': {
-    modelo: 'ENGAGE',
-    puerto: 'USB',
-    comandosNuevos: '1',
-    tipoPinblock: 'DUKPT',
-    dataSensibleEncriptada: '1',
-    mantenerConexion: '1',
-  },
+const resolvePinpadSections = (cfg) => {
+  const c = normalizeMegaPos(cfg);
+  const encrypt = c.pinpadEncryptData ? '1' : '0';
+  return {
+    pinpad: {
+      marca: 'VERIFONE',
+      tipoPuerto: c.pinpadPort,
+      dataSensibleEncriptada: encrypt,
+    },
+    'pinpad-verifone': {
+      modelo: c.pinpadModel,
+      puerto: c.pinpadPort,
+      comandosNuevos: c.pinpadNewCommands ? '1' : '0',
+      tipoPinblock: c.pinpadPinblock,
+      dataSensibleEncriptada: encrypt,
+      mantenerConexion: c.pinpadKeepConnection ? '1' : '0',
+    },
+    driverComunicacionSerial: {
+      driverComunicacionSerial: c.serialDriver ? '1' : '0',
+    },
+  };
 };
 /** Actualiza/inserta claves dentro de una sección exacta del ini (en memoria). */
 const upsertIniSection = (lines, sectionName, entries) => {
@@ -475,16 +481,19 @@ const upsertIniSection = (lines, sectionName, entries) => {
   const insert = Object.entries(pending).map(([k, v]) => `${k}=${v}`);
   if (insert.length) lines.splice(end, 0, ...insert);
 };
-const applyPinpadVerifone = (runtimeDir) => {
+const applyPinpadVerifone = (runtimeDir, cfg) => {
   const iniPath = path.join(runtimeDir, 'conf', 'vposconf.ini');
   if (!fs.existsSync(iniPath)) return;
   try {
+    const sections = resolvePinpadSections(cfg);
     const lines = fs.readFileSync(iniPath, 'utf8').split(/\r?\n/);
-    for (const [section, entries] of Object.entries(PINPAD_SECTIONS)) {
+    for (const [section, entries] of Object.entries(sections)) {
       upsertIniSection(lines, section, entries);
     }
     if (stateGuard.writeFileSafe(iniPath, lines.join('\n'), 'utf8')) {
-      log('[MEGA_POS] vposconf.ini: [pinpad] + [pinpad-verifone] aplicados (P200 ENGAGE/USB)');
+      const pv = sections['pinpad-verifone'];
+      const sd = sections.driverComunicacionSerial;
+      log(`[MEGA_POS] vposconf.ini: pinpad aplicado (modelo=${pv.modelo}, puerto=${pv.puerto}, comandosNuevos=${pv.comandosNuevos}, tipoPinblock=${pv.tipoPinblock}, dataSensibleEncriptada=${pv.dataSensibleEncriptada}, driverSerial=${sd.driverComunicacionSerial})`);
     }
   } catch (e) {
     logErr('[MEGA_POS] No se pudo aplicar config del pinpad:', e.message);
@@ -587,7 +596,7 @@ const startMegaPosServerUnlocked = async (app) => {
     const config = stateGuard.healConfigFiles(getVposSourceDir(), runtimeDir, log);
     applyConfigToIni(runtimeDir, cfg);
     applyVposUniversalActivation(runtimeDir);
-    applyPinpadVerifone(runtimeDir);
+    applyPinpadVerifone(runtimeDir, cfg);
     // Blindaje contra las otras dos averías que no se curan solas (ver
     // mega-pos-state-guard.js): la carpeta de resultados (99/LA) y el archivo
     // de estado del terminal (EB). Nunca impiden el arranque.
@@ -847,5 +856,5 @@ module.exports = {
   getMegaPosHealth,
   repairMegaPos,
   // Solo para tests.
-  _internals: { ensureRuntimeCopy, markerMatches, listVposStateDirs, backupVposState, restoreVposState, createSerializer, applyConfigToIni },
+  _internals: { ensureRuntimeCopy, markerMatches, listVposStateDirs, backupVposState, restoreVposState, createSerializer, applyConfigToIni, resolvePinpadSections, applyPinpadVerifone },
 };
