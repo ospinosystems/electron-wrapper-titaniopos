@@ -118,6 +118,16 @@ const DEFAULT_MEGA_POS = {
   // Canal con el que arranca el VPOS: 'primary' | 'secondary'. Lo cambia la UI
   // de la caja o el comando remoto `mega_pos_switch_channel`.
   activeChannel: 'primary',
+  // Perfil del pinpad Verifone ([pinpad], [pinpad-verifone], [driverComunicacionSerial]).
+  // Los defaults conservan el perfil ENGAGE/DUKPT validado en Megasoft; Banesco
+  // requiere comandosNuevos=0, tipoPinblock=TRIPLEDES, dataSensibleEncriptada=0.
+  pinpadModel: 'ENGAGE',
+  pinpadPort: 'USB',
+  pinpadNewCommands: true,
+  pinpadPinblock: 'DUKPT',
+  pinpadEncryptData: true,
+  pinpadKeepConnection: true,
+  serialDriver: true,
   lastConfigUpdate: '',
 };
 
@@ -267,6 +277,16 @@ function normalizeUi(raw) {
   return { ...DEFAULT_UI, ...(raw || {}) };
 }
 
+function normPinpadBool(v, def) {
+  if (v === undefined || v === null || v === '') return def;
+  if (typeof v === 'string') {
+    const s = v.trim().toLowerCase();
+    if (s === '0' || s === 'false' || s === 'no') return false;
+    if (s === '1' || s === 'true' || s === 'si' || s === 'sí') return true;
+  }
+  return Boolean(v);
+}
+
 function normalizeMegaPos(raw) {
   const base = { ...DEFAULT_MEGA_POS, ...(raw || {}) };
   return {
@@ -283,6 +303,13 @@ function normalizeMegaPos(raw) {
     secondaryPort: String(base.secondaryPort ?? '').replace(/\D+/g, ''),
     secondarySsl: base.secondarySsl === undefined || base.secondarySsl === null ? true : Boolean(base.secondarySsl),
     activeChannel: base.activeChannel === 'secondary' ? 'secondary' : 'primary',
+    pinpadModel: String(base.pinpadModel || '').trim().toUpperCase() === 'EVO' ? 'EVO' : 'ENGAGE',
+    pinpadPort: String(base.pinpadPort || '').trim().toUpperCase() === 'RS232' ? 'RS232' : 'USB',
+    pinpadNewCommands: normPinpadBool(base.pinpadNewCommands, DEFAULT_MEGA_POS.pinpadNewCommands),
+    pinpadPinblock: String(base.pinpadPinblock || '').trim().toUpperCase() === 'TRIPLEDES' ? 'TRIPLEDES' : 'DUKPT',
+    pinpadEncryptData: normPinpadBool(base.pinpadEncryptData, DEFAULT_MEGA_POS.pinpadEncryptData),
+    pinpadKeepConnection: normPinpadBool(base.pinpadKeepConnection, DEFAULT_MEGA_POS.pinpadKeepConnection),
+    serialDriver: normPinpadBool(base.serialDriver, DEFAULT_MEGA_POS.serialDriver),
     lastConfigUpdate: String(base.lastConfigUpdate ?? ''),
   };
 }
