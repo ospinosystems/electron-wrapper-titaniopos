@@ -519,6 +519,23 @@ class Tfhka:
             status = self._read_status_locked()
         return status
 
+    def _wait_post_flight_locked(self, max_attempts=20, poll_s=1.0, check_immediately=False):
+        """Sondea el status post-cierre hasta salir de _IN_TRANSACTION (o agotar max_attempts).
+
+        Puerto ABIERTO y lock tomado (uso interno). Devuelve (post_status, closed).
+        """
+        post = None
+        if check_immediately:
+            post = self._read_status_locked()
+            if not (post and post.get("status") in _IN_TRANSACTION):
+                return post, True
+        for _ in range(max_attempts):
+            time.sleep(poll_s)
+            post = self._read_status_locked()
+            if not (post and post.get("status") in _IN_TRANSACTION):
+                return post, True
+        return post, False
+
     def read_fp_status(self):
         """ENQ -> STS/ERR -> dar_status_error. Devuelve dict de status o None."""
         with _SERIAL_LOCK:
@@ -756,8 +773,12 @@ class Tfhka:
                             # (tipico: NAK/timeout en el '199' de corte) haria que
                             # el POS lo de por no impreso y reenvie -> factura
                             # DUPLICADA con consecutivo nuevo. Exito con aviso,
-                            # sin cancelar (no hay doc parcial que cancelar).
-                            post = self._read_status_locked()
+                            # sin cancelar (no hay doc parcial que cancelar),
+                            # PERO esperando post-flight a que la HKA salga de
+                            # _IN_TRANSACTION antes de soltar el puerto/lock
+                            # para que get_s1_data() no lea antes de tiempo ni
+                            # la siguiente caja cancele el documento en curso.
+                            post, _closed = self._wait_post_flight_locked(check_immediately=True)
                             return {"ok": True, "reason": "warn_tail_failed", "line": line,
                                     "sent": enviadas, "pre_status": pre, "post_status": post,
                                     "recovered_open_doc": recovered}
@@ -778,14 +799,7 @@ class Tfhka:
                 #    la fiscal, soltar el puerto antes de que cierre de verdad hacía
                 #    que la SIGUIENTE factura (de esta caja u otra) viera "en
                 #    transacción" y la cancelara — sale ANULADA bajo tráfico.
-                post = None
-                closed = False
-                for _ in range(20):
-                    time.sleep(1.0)
-                    post = self._read_status_locked()
-                    if not (post and post.get("status") in _IN_TRANSACTION):
-                        closed = True
-                        break
+                post, closed = self._wait_post_flight_locked(check_immediately=False)
                 return {"ok": True, "reason": None if closed else "warn_not_closed",
                         "sent": enviadas, "pre_status": pre, "post_status": post,
                         "recovered_open_doc": recovered}

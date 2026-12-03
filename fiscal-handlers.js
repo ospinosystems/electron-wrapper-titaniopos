@@ -24,6 +24,11 @@ const {
 
 const DEFAULT_CONNECT_TIMEOUT_MS = 3000;
 const DEFAULT_REQUEST_TIMEOUT_MS = 30000;
+const MISSING_JOB_GRACE_MS = 15_000;
+const MISSING_JOB_ERROR_MSG = 'Trabajo fiscal no encontrado en el servidor fiscal (posible reinicio)';
+const NON_TERMINAL_FISCAL_STATUSES = new Set(['pending', 'pendiente', 'processing', 'procesando']);
+const isNonTerminalFiscalStatus = (status) =>
+  NON_TERMINAL_FISCAL_STATUSES.has(String(status || '').toLowerCase());
 const UNREACHABLE_CODES = new Set([
   'ENOTFOUND', 'EAI_AGAIN', 'EAI_FAIL', 'EAI_NONAME', 'EAI_NODATA',
   'ECONNREFUSED', 'EHOSTUNREACH', 'ENETUNREACH', 'EHOSTDOWN', 'ETIMEDOUT',
@@ -373,9 +378,11 @@ const sendFiscalInvoice = async (serverUrl, invoiceData, fiscalMode = true, barc
 const checkFiscalJobStatus = async (serverUrl, jobId) => {
   try {
     const result = await makeFiscalRequest(`${serverUrl}/fiscal/estado/${jobId}`, 'GET');
+    const data = result.data && typeof result.data === 'object' ? result.data : {};
     return {
       success: result.statusCode === 200,
-      ...result.data,
+      ...data,
+      statusCode: result.statusCode,
     };
   } catch (error) {
     return {
@@ -1212,6 +1219,45 @@ const registerFiscalHandlers = (app) => {
           }
           saveFiscalResponses(app, responses);
         }
+      } else if (result.statusCode === 404) {
+        // trabajos_estado en fiscal.py vive solo en memoria: tras un reinicio del
+        // servidor fiscal, /fiscal/estado/<jobId> devuelve 404. Si el registro
+        // local lleva >= 15 s sin cerrar, lo pasamos a 'error' persistido para
+        // cortar el polling y subirlo a fiscal_responses.
+        const responses = loadFiscalResponses(app);
+        const idx = responses.findIndex(r => r.id === jobId);
+        if (idx !== -1 && isNonTerminalFiscalStatus(responses[idx].status)) {
+          const createdMs = Date.parse(responses[idx].createdAt || '');
+          const ageMs = Number.isFinite(createdMs) ? Date.now() - createdMs : MISSING_JOB_GRACE_MS;
+          if (ageMs >= MISSING_JOB_GRACE_MS) {
+            const nowIso = new Date().toISOString();
+            const prevResp =
+              responses[idx].response && typeof responses[idx].response === 'object'
+                ? responses[idx].response
+                : {};
+            responses[idx].status = 'error';
+            responses[idx].error = MISSING_JOB_ERROR_MSG;
+            responses[idx].processedAt = responses[idx].processedAt || nowIso;
+            responses[idx].response = {
+              ...prevResp,
+              status: 'error',
+              error: MISSING_JOB_ERROR_MSG,
+              message: MISSING_JOB_ERROR_MSG,
+              httpStatus: 404,
+            };
+            saveFiscalResponses(app, responses);
+            return {
+              ...result,
+              success: true,
+              job_id: jobId,
+              estado: 'error',
+              error: MISSING_JOB_ERROR_MSG,
+              message: MISSING_JOB_ERROR_MSG,
+              statusCode: 404,
+              notFound: true,
+            };
+          }
+        }
       }
 
       return result;
@@ -1261,9 +1307,29 @@ const registerFiscalHandlers = (app) => {
       const responses = loadFiscalResponses(app);
       const idx = responses.findIndex(r => r.id === responseId);
       if (idx !== -1) {
+        const nowIso = new Date().toISOString();
         responses[idx].syncAttempts = (responses[idx].syncAttempts || 0) + 1;
-        responses[idx].lastSyncAttempt = new Date().toISOString();
+        responses[idx].lastSyncAttempt = nowIso;
         responses[idx].syncError = errorMessage;
+        // Si el renderer reporta un timeout/error en un job que seguía sin
+        // cerrar ('pending'/'pendiente'/'processing'/'procesando'), pasarlo a
+        // 'error' sin borrar `resultado` previo para que fiscal-get-pending-responses
+        // lo recoja y suba a fiscal_responses en lugar de ignorarlo para siempre.
+        if (isNonTerminalFiscalStatus(responses[idx].status)) {
+          responses[idx].status = 'error';
+          responses[idx].error = errorMessage;
+          if (!responses[idx].processedAt) {
+            responses[idx].processedAt = nowIso;
+          }
+          const prevResp =
+            responses[idx].response && typeof responses[idx].response === 'object'
+              ? responses[idx].response
+              : {};
+          responses[idx].response = {
+            ...prevResp,
+            error: errorMessage,
+          };
+        }
         if (permanent || responses[idx].syncAttempts >= 20) {
           responses[idx].syncPermanentlyFailed = true;
         }
@@ -1767,12 +1833,16 @@ module.exports = {
   generateFiscalContent,
   generateCreditNoteContent,
   sendFiscalInvoice,
+  checkFiscalJobStatus,
   makeFiscalRequest,
   buildFiscalCandidateHosts,
   isUnreachableError,
+  isNonTerminalFiscalStatus,
   loadFiscalConfig,
   saveFiscalConfig,
   resolveFiscalConfig,
   DEFAULT_CONNECT_TIMEOUT_MS,
   DEFAULT_REQUEST_TIMEOUT_MS,
+  MISSING_JOB_GRACE_MS,
+  MISSING_JOB_ERROR_MSG,
 };
