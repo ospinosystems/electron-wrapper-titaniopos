@@ -54,6 +54,7 @@ const {
   resolveServerDir,
 } = require('./frontend-server-manager');
 const bootWatchdog = require('./boot-watchdog');
+const safeRender = require('./safe-render');
 
 function readBuildAppId() {
   try {
@@ -309,6 +310,18 @@ if (!gotTheLock) {
     if (mainWindow.isMinimized()) mainWindow.restore();
     mainWindow.show();
     mainWindow.focus();
+  });
+
+  // Safe-render auto-fallback (0 impacto en cajas sanas: sin safe-render.json
+  // ni flags CLI no agrega switches, no escribe en disco y no relanza).
+  safeRender.setBeforeRelaunchHook(() => {
+    try { stopFrontendServer(); } catch (_) {}
+    try { autoUpdater.autoInstallOnAppQuit = false; } catch (_) {}
+  });
+  safeRender.applyEarly();
+
+  app.on('child-process-gone', (_event, details) => {
+    try { safeRender.onChildProcessGone(details); } catch (_) {}
   });
 }
 
@@ -872,6 +885,17 @@ function createWindow() {
   bootWatchdog.setPresenter((state) => {
     if (!mainWindow.isDestroyed()) mainWindow.loadURL(buildRepairPage(state));
   });
+  bootWatchdog.setOnReady(() => {
+    try { safeRender.markBootReady(); } catch (_) {}
+  });
+  bootWatchdog.setOnTimeout((info) => {
+    try { return Boolean(safeRender.onBootTimeout(info).escalated); } catch (_) { return false; }
+  });
+
+  // Crash del renderer antes de TITANIO_APP_READY → escalar safe-render automáticamente.
+  mainWindow.webContents.on('render-process-gone', (_event, details) => {
+    try { safeRender.onRenderProcessGone(details); } catch (_) {}
+  });
 
   loadAppUI(mainWindow);
 
@@ -955,6 +979,14 @@ function createWindow() {
   }
 
   mainWindow.webContents.on('did-finish-load', () => {
+    try {
+      const loadedUrl = mainWindow && !mainWindow.isDestroyed() ? mainWindow.webContents.getURL() : '';
+      if (safeRender.isAppHttpUrl(loadedUrl)) {
+        bootWatchdog.noteDidFinishLoad(loadedUrl);
+        safeRender.noteAppDidFinishLoad(loadedUrl);
+      }
+    } catch (_) {}
+
     mainWindow.webContents.executeJavaScript(`
       window._originalPrint = window.print;
       window.print = function() {

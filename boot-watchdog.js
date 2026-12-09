@@ -76,7 +76,10 @@ let lastAppUrl = null;  // última URL real de la app (para recargar tras repara
 let repairing = false;
 let logFile = null;
 let fatalHits = 0;
+let didFinishLoad = false;
 let present = null;     // (info) => void — la pone main.js, que sabe dibujar
+let onReadyHook = null; // () => void — notifica a safe-render al llegar TITANIO_APP_READY
+let onTimeoutHook = null; // ({ url, didFinishLoad }) => boolean — rescate safe-render ante pantalla blanca
 
 function log(msg) {
   const line = `[${new Date().toISOString()}] [WATCHDOG] ${msg}`;
@@ -195,6 +198,18 @@ async function repairNow(win) {
 /** main.js registra acá cómo dibujar la pantalla (evita el require circular). */
 function setPresenter(fn) { present = typeof fn === 'function' ? fn : null; }
 
+/** Hooks opcionales para coordinar el rescate safe-render (sin acoplar módulos). */
+function setOnReady(fn) { onReadyHook = typeof fn === 'function' ? fn : null; }
+function setOnTimeout(fn) { onTimeoutHook = typeof fn === 'function' ? fn : null; }
+
+/** Registra que el frame principal terminó de cargar la URL real de la app. */
+function noteDidFinishLoad(url) {
+  if (!armedFor) return;
+  if (typeof url === 'string' && /^https?:\/\//i.test(url.trim())) {
+    didFinishLoad = true;
+  }
+}
+
 /** Empieza a vigilar la carga de `url`. Llamar justo después de `loadURL`. */
 function arm(win, url) {
   disarm('re-armando');
@@ -202,9 +217,22 @@ function arm(win, url) {
   armedFor = url;
   lastAppUrl = url;
   fatalHits = 0;
+  didFinishLoad = false;
   const prev = readHeal().level;
   if (prev > 0) log(`arranque vigilado tras una reparación previa (nivel ${prev})`);
   timer = setTimeout(() => {
+    const watchedUrl = armedFor;
+    const loaded = didFinishLoad;
+    if (onTimeoutHook && watchedUrl && !repairing) {
+      try {
+        if (onTimeoutHook({ url: watchedUrl, didFinishLoad: loaded }) === true) {
+          disarm('escalado safe-render');
+          return;
+        }
+      } catch (e) {
+        log(`onTimeoutHook falló: ${e && e.message}`);
+      }
+    }
     showFailure(win, `sin ${READY_SIGNAL} en ${Math.round(TIMEOUT_MS / 1000)}s`);
   }, TIMEOUT_MS);
 }
@@ -214,10 +242,14 @@ function disarm(reason) {
   if (timer) { clearTimeout(timer); timer = null; }
   if (armedFor && reason) log(`vigilancia desactivada (${reason})`);
   armedFor = null;
+  didFinishLoad = false;
 }
 
 /** La UI arrancó: se desarma y se borra el historial de reparaciones. */
 function noteReady() {
+  if (onReadyHook) {
+    try { onReadyHook(); } catch (_) {}
+  }
   if (!armedFor && readHeal().level === 0) return;
   disarm(null);
   if (readHeal().level > 0) log('la UI arrancó bien → historial de reparación reseteado');
@@ -238,6 +270,7 @@ function onConsoleMessage(win, message) {
 }
 
 module.exports = {
-  arm, disarm, noteReady, onConsoleMessage, repairNow, setPresenter,
+  arm, disarm, noteReady, noteDidFinishLoad, onConsoleMessage, repairNow,
+  setPresenter, setOnReady, setOnTimeout,
   nextLevel, READY_SIGNAL, MAX_LEVEL, LEVEL_INFO,
 };
