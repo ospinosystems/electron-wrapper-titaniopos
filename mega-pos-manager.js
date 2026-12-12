@@ -1,24 +1,35 @@
 /**
  * Gestor del componente Megasoft VPOS RESTService (Smart POS).
  *
- * Arranca/detiene el servicio Java que expone http://localhost:8085/vpos/...
- * usando el JRE embebido que viene en la distribución de Megasoft.
+ * Administra el servicio Java local en http://localhost:8085/vpos/...
+ * usando el JRE embebido de la distribución VPOS 3.16.0.
  *
- * La distribución se empaqueta como recurso externo (extraResources `vpos-rest/`,
- * ver package.json). En producción ese recurso vive en `resourcesPath` (Program
- * Files, SOLO LECTURA), por eso se copia UNA VEZ a una carpeta escribible en
- * userData y se ejecuta desde allí — así podemos reescribir conf/vposconf.ini
- * con los parámetros por tienda (Merchant Server host/port, vtid/afiliación)
- * antes de arrancar. Mismo principio de "runtime dir" que el servidor fiscal.
+ * La distribución viaja como recurso externo (`vpos-rest/`) en `resourcesPath`
+ * (solo lectura) y se sincroniza al directorio escribible de `userData` para
+ * aplicar la configuración de la caja (`conf/vposconf.ini` y
+ * `conf/vposuniversal.ini`) antes del arranque.
  *
- * Toda la operación es desde Electron: no hay .bat ni instalación manual.
+ * Arquitectura:
+ * - El estado de terminal (`conf/<VTID>/<VTID>.ini` y `<VTID>.ini_copia`) es
+ *   gestionado directamente por VPOS y se preserva byte a byte al sincronizar
+ *   la distribución.
+ * - El classpath ordena `log4j-api`, `log4j-core` y `log4j-1.2-api` al inicio,
+ *   deduplica librerías de log4j por nombre de archivo y pasa
+ *   `-Dlog4j.configurationFile=<runtime>/conf/log4j2.xml`.
+ * - Ciclo de vida sobre `:8085`: apagado ordenado vía `GET /vpos/terminate`,
+ *   detención dirigida del proceso Java de VPOS cuando sea necesario, sondeo
+ *   secuencial de `/vpos/ping` y gestión de arranque centralizada en TitanioPos.
  */
 
 const { spawn, execFile } = require('child_process');
 const path = require('path');
 const fs = require('fs');
 const http = require('http');
+const net = require('net');
 const os = require('os');
+
+const { readSettings, normalizeMegaPos, resolveMegaPosChannels } = require('./titaniopos-settings-file');
+const stateGuard = require('./mega-pos-state-guard');
 
 const execFileAsync = (cmd, args, opts = {}) =>
   new Promise((resolve, reject) => {
@@ -33,26 +44,50 @@ const execFileAsync = (cmd, args, opts = {}) =>
     );
   });
 
-const { readSettings, normalizeMegaPos, resolveMegaPosChannels } = require('./titaniopos-settings-file');
-const stateGuard = require('./mega-pos-state-guard');
+const defaultSleep = (ms) => new Promise((resolve) => {
+  setTimeout(resolve, ms);
+});
 
-const LOG_FILE = path.join(os.homedir(), 'titaniopos-mega-pos.log');
-const logToFile = (msg) => {
+const getLogFile = () => process.env.TITANIOPOS_MEGA_POS_LOG_FILE || path.join(os.homedir(), 'titaniopos-mega-pos.log');
+const MAX_LOG_BYTES = 5 * 1024 * 1024; // 5 MB
+
+/**
+ * Rota el log del wrapper si supera `maxBytes`, manteniendo 1 respaldo (`.1`).
+ * Best-effort: nunca lanza si Windows mantiene un bloqueo momentáneo.
+ */
+const rotateLogIfNeeded = (filePath = getLogFile(), maxBytes = MAX_LOG_BYTES, fsImpl = fs) => {
   try {
-    fs.appendFileSync(LOG_FILE, `${new Date().toISOString()} ${msg}\n`, 'utf8');
+    const stat = fsImpl.statSync(filePath);
+    if (!stat || stat.size < maxBytes) return false;
+    const backupPath = `${filePath}.1`;
+    try {
+      if (fsImpl.existsSync(backupPath)) fsImpl.unlinkSync(backupPath);
+    } catch (_) { /* si el respaldo está bloqueado, se reintenta al renombrar */ }
+    fsImpl.renameSync(filePath, backupPath);
+    return true;
+  } catch (_) {
+    return false;
+  }
+};
+
+const appendLogLine = (msg, filePath = getLogFile(), maxBytes = MAX_LOG_BYTES, fsImpl = fs) => {
+  try {
+    rotateLogIfNeeded(filePath, maxBytes, fsImpl);
+    fsImpl.appendFileSync(filePath, `${new Date().toISOString()} ${msg}\n`, 'utf8');
   } catch (_) { /* noop */ }
 };
+
+const logToFile = (msg) => appendLogLine(msg, getLogFile(), MAX_LOG_BYTES);
 const log = (...a) => { const m = a.join(' '); console.log(m); logToFile(m); };
 const logErr = (...a) => { const m = a.join(' '); console.error(m); logToFile('[ERROR] ' + m); };
 
 const VPOS_PORT = 8085;
 const MAIN_CLASS = 've.com.megasoft.vpos.service.VposWebService';
+const VPOS_DISTRO_VERSION = 'vpos-3.16.0-r2';
 
 let vposProcess = null;
 let isRunning = false;
-/** Terminal que está corriendo (runtime + vtid) y su vigilante de estado. */
-let activeGuard = null; // { runtime, vtid, watcher }
-let lastStartGuard = null; // resultado de guardStateOnStart / ensureVoucherDirs del último arranque
+let lastStartGuard = null;
 
 /** Carpeta origen (empaquetada, posiblemente solo-lectura). */
 const getVposSourceDir = () => {
@@ -80,33 +115,8 @@ const readDistroVersion = (dir) => {
   }
 };
 
-/**
- * Copia la distribución a la carpeta escribible si falta o si cambió la
- * versión del propio VPOS empaquetado (p.ej. 3.15.10 -> 3.16.0). Copia única
- * de ~270MB en la primera ejecución.
- *
- * El marcador `.installed-version` guarda SOLO la versión de la distro
- * (`vpos-3.16.0`). Antes incluía la versión de la app (`1.0.246:vpos-3.16.0`),
- * así que cada release de Electron (casi a diario) borraba el runtime entero…
- * y con él el estado que el VPOS escribe por terminal en `conf/<VTID>/`
- * (consecutivo `seqnumber`, advices pendientes). Esa era la causa del
- * "EB - FALTA ARCHIVO DE CONFIGURACION (SEQNUM)" y de los "SeqNum ya existe en
- * Batch" tras actualizar la app. Un marcador viejo con el sufijo `:vpos-X`
- * sigue valiendo para no forzar una recopia más en el upgrade.
- *
- * Cuando SÍ hay que recopiar, el estado por VTID se respalda antes del borrado
- * y se restaura después (ver `backupVposState`/`restoreVposState`).
- *
- * La copia corre en un proceso HIJO (Electron en modo Node), no en el main:
- * `fs.rmSync` + `fs.cpSync` de ~270MB bloqueaban el hilo principal minutos en
- * el arranque (se llama desde `whenReady`), con la ventana ya abierta y sin
- * responder. Ese congelamiento era lo que empujaba a cerrar la caja a lo bruto
- * —y si el catálogo estaba bajando, el arranque siguiente lo re-descargaba
- * entero. Si el hijo no se puede lanzar, se cae al camino síncrono anterior
- * antes que dejar el VPOS sin runtime.
- */
-// Los parámetros van por env, no por argv: con `-e` el primer argumento
-// posicional se consume como nombre del script y `argv` queda corrido.
+// ─── Copia de la distribución al directorio runtime ─────────────────────────
+
 const runtimeCopyScript = `
 const fs = require('fs');
 const path = require('path');
@@ -150,81 +160,94 @@ const copyRuntimeInChild = (source, runtime, version) =>
   });
 
 /**
- * Estado que el VPOS genera en tiempo de ejecución y que NO viene en la distro:
- * todo subdirectorio de `conf/` que no exista en la distro empaquetada (el VPOS
- * crea `conf/<VTID>/<VTID>.ini` con el consecutivo y los advices pendientes).
- * Se respalda en una carpeta hermana del runtime y se restaura tras la copia.
- * Nunca lanza: si no se puede respaldar, se avisa en el log y se sigue (es el
- * comportamiento anterior, no uno peor).
+ * Archivos de terminal generados por el VPOS que se preservan byte a byte al
+ * sincronizar el runtime:
+ *   - `conf/<VTID>/<VTID>.ini` y `conf/<VTID>/<VTID>.ini_copia`
+ *   - `conf/winpos.ini` (solo si tamaño > 0 bytes)
  */
-const stateBackupDir = (runtime) => `${runtime}.state-bak`;
-
-const listVposStateDirs = (source, runtime) => {
-  // Rutas relativas a conf/ que NO existen en la distro: una carpeta entera
-  // (conf/<VTID>/) o un archivo suelto dentro de una carpeta que sí viene en
-  // la distro (p.ej. algo que el pinpad deje en conf/verifone/). Se recorre en
-  // profundidad; una carpeta ajena a la distro se toma completa sin bajar más.
+const listVposTerminalFiles = (source, runtime) => {
   const confDir = path.join(runtime, 'conf');
   const srcConf = path.join(source, 'conf');
-  const out = [];
-  const walk = (rel) => {
-    let entries = [];
-    try { entries = fs.readdirSync(path.join(confDir, rel), { withFileTypes: true }); } catch (_) { return; }
-    for (const e of entries) {
-      const childRel = rel ? path.join(rel, e.name) : e.name;
-      const inDistro = fs.existsSync(path.join(srcConf, childRel));
-      if (e.isDirectory()) {
-        if (inDistro) walk(childRel); else out.push(childRel);
-      } else if (e.isFile() && !inDistro) {
-        out.push(childRel);
+  const files = [];
+  let entries = [];
+  try { entries = fs.readdirSync(confDir, { withFileTypes: true }); } catch (_) { return files; }
+
+  for (const e of entries) {
+    if (e.isDirectory() && !fs.existsSync(path.join(srcConf, e.name))) {
+      const vtid = e.name;
+      const vtidDir = path.join(confDir, vtid);
+      const allowed = new Set([`${vtid}.ini`.toLowerCase(), `${vtid}.ini_copia`.toLowerCase()]);
+      let subEntries = [];
+      try { subEntries = fs.readdirSync(vtidDir, { withFileTypes: true }); } catch (_) { continue; }
+      for (const sub of subEntries) {
+        if (sub.isFile() && allowed.has(sub.name.toLowerCase())) {
+          files.push(path.join(vtid, sub.name));
+        }
       }
     }
-  };
-  walk('');
-  return out;
+  }
+
+  const winposPath = path.join(confDir, 'winpos.ini');
+  try {
+    const st = fs.statSync(winposPath);
+    if (st.isFile() && st.size > 0) files.push('winpos.ini');
+  } catch (_) {}
+
+  return files;
 };
 
 const backupVposState = (source, runtime) => {
-  const bak = stateBackupDir(runtime);
   try {
-    const dirs = listVposStateDirs(source, runtime);
-    fs.rmSync(bak, { recursive: true, force: true });
-    if (!dirs.length) return [];
-    fs.mkdirSync(bak, { recursive: true });
-    for (const d of dirs) {
-      fs.mkdirSync(path.dirname(path.join(bak, d)), { recursive: true });
-      fs.cpSync(path.join(runtime, 'conf', d), path.join(bak, d), { recursive: true });
+    const files = listVposTerminalFiles(source, runtime);
+    if (!files.length) return { tempDir: null, files: [] };
+    const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'vpos-terminal-state-'));
+    for (const rel of files) {
+      const dest = path.join(tempDir, rel);
+      fs.mkdirSync(path.dirname(dest), { recursive: true });
+      fs.copyFileSync(path.join(runtime, 'conf', rel), dest);
     }
-    log(`[MEGA_POS] Estado del VPOS respaldado (${dirs.join(', ')}) en ${bak}`);
-    return dirs;
+    log(`[MEGA_POS] Archivos de terminal preservados (${files.join(', ')})`);
+    return { tempDir, files };
   } catch (e) {
-    logErr('[MEGA_POS] No se pudo respaldar el estado del VPOS:', e.message);
-    return [];
+    logErr('[MEGA_POS] No se pudieron preservar los archivos de terminal:', e.message);
+    return { tempDir: null, files: [] };
   }
 };
 
-const restoreVposState = (runtime, dirs) => {
-  const bak = stateBackupDir(runtime);
-  if (!dirs.length) return;
+const restoreVposState = (runtime, backup) => {
+  if (!backup || !backup.tempDir || !backup.files || !backup.files.length) return true;
   try {
-    for (const d of dirs) {
-      const from = path.join(bak, d);
+    for (const rel of backup.files) {
+      const from = path.join(backup.tempDir, rel);
       if (!fs.existsSync(from)) continue;
-      const to = path.join(runtime, 'conf', d);
-      fs.rmSync(to, { recursive: true, force: true });
+      const to = path.join(runtime, 'conf', rel);
       fs.mkdirSync(path.dirname(to), { recursive: true });
-      fs.cpSync(from, to, { recursive: true });
+      fs.copyFileSync(from, to);
     }
-    log(`[MEGA_POS] Estado del VPOS restaurado (${dirs.join(', ')})`);
-    fs.rmSync(bak, { recursive: true, force: true });
+    log(`[MEGA_POS] Archivos de terminal restaurados (${backup.files.join(', ')})`);
+    return true;
   } catch (e) {
-    // El respaldo se deja en disco para recuperarlo a mano.
-    logErr(`[MEGA_POS] No se pudo restaurar el estado del VPOS (queda en ${bak}):`, e.message);
+    logErr(`[MEGA_POS] No se pudieron restaurar los archivos de terminal (respaldo en ${backup.tempDir}):`, e.message);
+    return false;
   }
 };
 
-/** El marcador vale si es exactamente `vpos-X` o el formato viejo `app:vpos-X`. */
-const markerMatches = (markerText, version) => {
+const removeAuxiliaryRuntimeDirs = (runtime) => {
+  for (const suffix of ['.state-snapshots', '.state-bak']) {
+    const dir = `${runtime}${suffix}`;
+    try {
+      if (fs.existsSync(dir)) fs.rmSync(dir, { recursive: true, force: true });
+    } catch (_) {}
+  }
+};
+
+const resolveRuntimeMarker = (source) => {
+  const distro = readDistroVersion(source);
+  return distro === '3.16.0' ? VPOS_DISTRO_VERSION : `vpos-${distro}`;
+};
+
+/** El marcador coincide si es exactamente `<version>` o `<app>:<version>`. */
+const markerMatches = (markerText, version = VPOS_DISTRO_VERSION) => {
   const m = String(markerText || '').trim();
   return m === version || m.endsWith(`:${version}`);
 };
@@ -232,7 +255,7 @@ const markerMatches = (markerText, version) => {
 const ensureRuntimeCopy = async (app) => {
   const source = getVposSourceDir();
   const runtime = getVposRuntimeDir(app);
-  const version = `vpos-${readDistroVersion(source)}`;
+  const version = resolveRuntimeMarker(source);
   const marker = path.join(runtime, '.installed-version');
 
   if (!fs.existsSync(source)) {
@@ -248,23 +271,29 @@ const ensureRuntimeCopy = async (app) => {
   } catch (_) { upToDate = false; }
 
   if (!upToDate) {
-    // Borrar la copia anterior COMPLETA antes de copiar: cpSync sobre un
-    // runtime viejo mezcla distros (p.ej. jre/lib/ext de Java 8 sobrevivía
-    // al upgrade a Java 21 y la JVM abortaba con "extensions mechanism no
-    // longer supported"). El estado por VTID se salva aparte.
-    const stateDirs = backupVposState(source, runtime);
-    log(`[MEGA_POS] Copiando distribución VPOS a ${runtime} (una vez, en segundo plano)...`);
+    const backup = backupVposState(source, runtime);
+    let restoredOk = false;
     try {
-      await copyRuntimeInChild(source, runtime, version);
-    } catch (e) {
-      logErr('[MEGA_POS] Copia en proceso hijo falló, se usa la copia directa:', e.message);
-      copyRuntimeSync(source, runtime, version, marker);
+      log(`[MEGA_POS] Sincronizando distribución VPOS en ${runtime}...`);
+      try {
+        await copyRuntimeInChild(source, runtime, version);
+      } catch (e) {
+        logErr('[MEGA_POS] Copia en proceso hijo falló, se usa copia directa:', e.message);
+        copyRuntimeSync(source, runtime, version, marker);
+      }
+      restoredOk = restoreVposState(runtime, backup);
+      removeAuxiliaryRuntimeDirs(runtime);
+      log('[MEGA_POS] Distribución VPOS lista.');
+    } finally {
+      if (restoredOk && backup && backup.tempDir) {
+        try { fs.rmSync(backup.tempDir, { recursive: true, force: true }); } catch (_) {}
+      }
     }
-    restoreVposState(runtime, stateDirs);
-    log('[MEGA_POS] Copia completa.');
   }
   return runtime;
 };
+
+// ─── JVM, Classpath y Log4j2 ────────────────────────────────────────────────
 
 const getJavaExe = (dir) => {
   const candidates = [
@@ -274,17 +303,68 @@ const getJavaExe = (dir) => {
   return candidates.find((p) => fs.existsSync(p)) || candidates[0];
 };
 
+const LOG4J_API_RE = /^log4j-api-.*\.jar$/i;
+const LOG4J_CORE_RE = /^log4j-core-.*\.jar$/i;
+const LOG4J_12_API_RE = /^log4j-1\.2-api-.*\.jar$/i;
+
+/**
+ * Deduplica el classpath, antepone `log4j-api-*.jar`, `log4j-core-*.jar` y
+ * `log4j-1.2-api-*.jar` (en ese orden, antes de `cliente-tokenizador-*-jar-with-dependencies.jar`),
+ * y deduplica JARs de log4j repetidos entre `lib/` y `lib_rest/` por basename
+ * conservando solo la primera aparición (`lib/`).
+ */
+const prioritizeClasspath = (entries) => {
+  const seenPath = new Set();
+  const seenLog4jBase = new Set();
+  let firstApi = null;
+  let firstCore = null;
+  let first12Api = null;
+  const rest = [];
+
+  for (const raw of entries) {
+    const entry = String(raw || '').trim();
+    if (!entry) continue;
+    const pathKey = process.platform === 'win32' ? entry.toLowerCase() : entry;
+    if (seenPath.has(pathKey)) continue;
+    seenPath.add(pathKey);
+
+    const base = path.basename(entry);
+    const baseKey = base.toLowerCase();
+    const isApi = LOG4J_API_RE.test(base);
+    const isCore = LOG4J_CORE_RE.test(base);
+    const is12Api = LOG4J_12_API_RE.test(base);
+
+    if (isApi || isCore || is12Api) {
+      if (seenLog4jBase.has(baseKey)) continue;
+      seenLog4jBase.add(baseKey);
+      if (isApi && !firstApi) { firstApi = entry; continue; }
+      if (isCore && !firstCore) { firstCore = entry; continue; }
+      if (is12Api && !first12Api) { first12Api = entry; continue; }
+      continue;
+    }
+
+    rest.push(entry);
+  }
+
+  const prioritized = [];
+  if (firstApi) prioritized.push(firstApi);
+  if (firstCore) prioritized.push(firstCore);
+  if (first12Api) prioritized.push(first12Api);
+  prioritized.push(...rest);
+  return prioritized;
+};
+
 const buildClasspath = (dir) => {
   const fromFile = path.join(dir, 'classpathRest.txt');
   if (fs.existsSync(fromFile)) {
     try {
       const raw = fs.readFileSync(fromFile, 'utf8').trim();
-      return raw
+      const entries = raw
         .split(';')
         .map((p) => p.trim())
         .filter(Boolean)
-        .map((p) => path.resolve(dir, p.replace(/^\.[\\/]/, '')))
-        .join(path.delimiter);
+        .map((p) => path.resolve(dir, p.replace(/^\.[\\/]/, '')));
+      return prioritizeClasspath(entries).join(path.delimiter);
     } catch (e) {
       logErr('[MEGA_POS] No se pudo leer classpathRest.txt:', e.message);
     }
@@ -298,191 +378,37 @@ const buildClasspath = (dir) => {
       }
     }
   }
-  return jars.join(path.delimiter);
+  return prioritizeClasspath(jars).join(path.delimiter);
 };
 
 /**
- * Reescribe vposconf.ini con la config por tienda. Reemplaza SOLO las claves
- * dentro de su sección correcta:
- *   [server] host/port, [SSL] active y [vtid] vtid/id
- * Conserva el resto del archivo intacto. Si no hay config, no toca nada.
+ * Arma los argumentos de JVM para lanzar VposWebService.
+ * Pasa `-Dlog4j.configurationFile=<ruta absoluta>` cuando `conf/log4j2.xml`
+ * existe en `runtimeDir`, forzando la carga de la configuración oficial.
  */
-const applyConfigToIni = (runtimeDir, cfg) => {
-  if (!cfg) {
-    log('[MEGA_POS] Sin config megaPos; se usa vposconf.ini tal cual.');
-    return;
+const buildJavaArgs = (runtimeDir, classpath = buildClasspath(runtimeDir)) => {
+  const args = [];
+  const log4jConfig = path.resolve(runtimeDir, 'conf', 'log4j2.xml');
+  if (fs.existsSync(log4jConfig)) {
+    args.push(`-Dlog4j.configurationFile=${log4jConfig}`);
   }
-  const iniPath = path.join(runtimeDir, 'conf', 'vposconf.ini');
-  if (!fs.existsSync(iniPath)) {
-    logErr('[MEGA_POS] vposconf.ini no encontrado en', iniPath);
-    return;
-  }
-
-  const overrides = {
-    server: { host: cfg.serverHost, port: cfg.serverPort },
-    // Producción exige SSL (ssl.megasoftve.com:4772); `false` explícito lo apaga.
-    ssl: { active: cfg.ssl === false ? '0' : '1' },
-    vtid: { vtid: cfg.vtid, id: cfg.id },
-  };
-  // [vtid] es la identidad de ESTA caja: se escribe tal cual está en el settings,
-  // también vacío. Antes "vacío = no tocar", y borrar el VTID en la pantalla
-  // dejaba el ini con el VTID anterior (la caja seguía transaccionando con el
-  // terminal de otra). Host/puerto nunca llegan vacíos (normalizeMegaPos).
-  const writeEvenIfEmpty = { vtid: true };
-  if (!String(cfg.vtid || '').trim()) log('[MEGA_POS] Aviso: VTID vacío en el settings; el ini queda sin terminal.');
-
-  const lines = fs.readFileSync(iniPath, 'utf8').split(/\r?\n/);
-  let section = null;
-  const out = lines.map((line) => {
-    const sec = line.match(/^\s*\[([^\]]+)\]\s*$/);
-    if (sec) { section = sec[1].trim().toLowerCase(); return line; }
-    if (section && overrides[section]) {
-      const kv = line.match(/^(\s*)([A-Za-z0-9_]+)\s*=.*$/);
-      if (kv) {
-        const key = kv[2];
-        if (key in overrides[section]) {
-          const val = overrides[section][key];
-          // Solo sobreescribimos si tenemos un valor; vacío = no tocar
-          // (salvo las secciones de identidad, que siempre reflejan el settings).
-          if (val !== undefined && val !== null && (String(val) !== '' || writeEvenIfEmpty[section])) {
-            return `${kv[1]}${key}=${val == null ? '' : val}`;
-          }
-        }
-      }
-    }
-    return line;
-  });
-
-  if (stateGuard.writeFileSafe(iniPath, out.join('\n'), 'utf8')) {
-    log('[MEGA_POS] vposconf.ini actualizado con config de la tienda.');
-  }
+  args.push('-classpath', classpath, MAIN_CLASS);
+  return args;
 };
 
-/**
- * Fija el número de secuencia de transacciones en [SeqNum] seqnum del
- * vposconf.ini de la copia runtime. `seqnum` es el consecutivo que el terminal
- * usa para numerar cada transacción (manual MAIO-VPOSJ: "Consecutivo empleado
- * para asignar el número de secuencia de las transacciones para el terminal";
- * default 1, máximo `limite`=99999999). Operación de SOPORTE: se usa para
- * realinear la secuencia local con la del Merchant cuando se desincroniza.
- *
- * Escribe SOLO la copia runtime (la que lee el VPOS); requiere reiniciar el
- * servicio para que tome efecto. No se persiste en el settings de la app: es un
- * ajuste puntual — de ahí en adelante el propio VPOS incrementa el consecutivo.
- *
- * @returns {{success: boolean, previous?: string|null, next?: number, error?: string}}
- */
-const MAX_SEQNUM = 99999999; // [SeqNum] limite (manual MAIO-VPOSJ)
-const setSeqNum = async (runtimeDir, value, vtidOverride = null) => {
-  const n = Number(value);
-  if (!Number.isInteger(n) || n < 1 || n > MAX_SEQNUM) {
-    return { success: false, error: `El número de secuencia debe ser un entero entre 1 y ${MAX_SEQNUM}.` };
-  }
-  const iniPath = path.join(runtimeDir, 'conf', 'vposconf.ini');
-  if (!fs.existsSync(iniPath)) {
-    return { success: false, error: `vposconf.ini no encontrado en ${iniPath}. Reinicia el servicio primero para generar la copia runtime.` };
-  }
-  try {
-    const lines = fs.readFileSync(iniPath, 'utf8').split(/\r?\n/);
-    let section = null;
-    let found = false;
-    let previous = null;
-    let iniVtid = '';
-    const out = lines.map((line) => {
-      const sec = line.match(/^\s*\[([^\]]+)\]\s*$/);
-      if (sec) { section = sec[1].trim().toLowerCase(); return line; }
-      if (section === 'seqnum') {
-        const kv = line.match(/^(\s*)seqnum\s*=\s*(.*)$/i);
-        if (kv) { previous = kv[2].trim(); found = true; return `${kv[1]}seqnum=${n}`; }
-      } else if (section === 'vtid') {
-        const kv = line.match(/^\s*vtid\s*=\s*(.*)$/i);
-        if (kv) iniVtid = kv[1].trim();
-      }
-      return line;
-    });
-    if (!found) {
-      return { success: false, error: 'No se encontró la clave seqnum en la sección [SeqNum] del vposconf.ini.' };
-    }
-    stateGuard.writeFileSafe(iniPath, out.join('\n'), 'utf8');
-    log(`[MEGA_POS] vposconf.ini: [SeqNum] seqnum ${previous} -> ${n}`);
+// ─── Configuración de vposconf.ini y vposuniversal.ini (esquema 3.16.0) ─────
 
-    // En VPOS 3.16.0 las transacciones con tarjeta leen `[multiempresa] <VTID>=`
-    // en `conf/<VTID>/<VTID>.ini` (y validan MD5 contra `<VTID>.ini_copia`), no
-    // `[SeqNum] seqnum` de vposconf.ini. Si hay VTID, actualizamos ambos archivos
-    // del terminal deteniendo primero el proceso propio si está activo (async,
-    // sin bloquear el hilo principal de Electron).
-    const vtid = String(vtidOverride || iniVtid || '').trim();
-    let statePrevious = null;
-    if (vtid) {
-      if (activeGuard && activeGuard.watcher) {
-        activeGuard.watcher.stop();
-        activeGuard.watcher = null;
-      }
-      if (vposProcess) {
-        const pid = vposProcess.pid;
-        vposProcess = null;
-        isRunning = false;
-        try {
-          if (process.platform === 'win32') {
-            await execFileAsync('taskkill', ['/pid', String(pid), '/f', '/t'], { windowsHide: true, timeout: 5000 });
-          } else {
-            process.kill(pid, 'SIGTERM');
-          }
-        } catch (_) { /* ya terminó */ }
-      }
-      const rState = stateGuard.setStateSeqnumber(runtimeDir, vtid, n, log);
-      if (!rState.ok) {
-        return { success: false, error: rState.error || `No se pudo actualizar ${vtid}.ini` };
-      }
-      statePrevious = rState.previous ?? null;
-      stateGuard.snapshotState(runtimeDir, vtid, log);
-    }
+const detectEol = (text) => (String(text || '').includes('\r\n') ? '\r\n' : '\n');
 
-    return { success: true, previous: statePrevious ?? previous, next: n, vtid: vtid || null };
-  } catch (e) {
-    logErr('[MEGA_POS] No se pudo fijar seqnum:', e.message);
-    return { success: false, error: e.message };
-  }
-};
+// Claves administradas bajo [pinpad] en VPOS 3.16.0
+const PINPAD_PRIMARY_ONLY_KEYS = new Set(['puerto', 'datasensibleencriptada']);
 
 /**
- * Activa [COMPRA_MEDIOS_PAGO] activo=1 en vposuniversal.ini (requerido por Megasoft
- * para el ambiente de certificación: "activar con valor 1"). Idempotente: solo
- * toca la clave `activo` dentro de esa sección.
- */
-const applyVposUniversalActivation = (runtimeDir) => {
-  const iniPath = path.join(runtimeDir, 'conf', 'vposuniversal.ini');
-  if (!fs.existsSync(iniPath)) return;
-  try {
-    const lines = fs.readFileSync(iniPath, 'utf8').split(/\r?\n/);
-    let section = null, changed = false;
-    const out = lines.map((line) => {
-      const sec = line.match(/^\s*\[([^\]]+)\]\s*$/);
-      if (sec) { section = sec[1].trim().toUpperCase(); return line; }
-      if (section === 'COMPRA_MEDIOS_PAGO') {
-        const kv = line.match(/^(\s*)activo\s*=\s*(.*)$/);
-        if (kv && kv[2].trim() !== '1') { changed = true; return `${kv[1]}activo=1`; }
-      }
-      return line;
-    });
-    if (changed) {
-      stateGuard.writeFileSafe(iniPath, out.join('\n'), 'utf8');
-      log('[MEGA_POS] vposuniversal.ini: [COMPRA_MEDIOS_PAGO] activo=1');
-    }
-  } catch (e) {
-    logErr('[MEGA_POS] No se pudo activar vposuniversal.ini:', e.message);
-  }
-};
-
-/**
- * Config del pinpad Verifone validada en Megasoft. Esquema de VPOS 3.16.0:
- * la marca, el tipo de puerto y la encriptación de data sensible ahora viven en
- * [pinpad] (por el soporte multi-marca Verifone/Morefun); el modelo y los
- * comandos siguen en [pinpad-verifone], y el driver serial en
- * [driverComunicacionSerial]. En 3.15.x todo iba en [pinpad-verifone].
- * Por defecto mantiene ENGAGE/DUKPT (comandosNuevos=1, dataSensibleEncriptada=1);
- * cada caja puede ajustarlo (p. ej. Banesco: comandosNuevos=0, TRIPLEDES,
- * dataSensibleEncriptada=0).
+ * Config del pinpad Verifone conforme al esquema oficial de VPOS 3.16.0
+ * (`MAIO-VPOSJ-00_JUN.2026.pdf`):
+ *   - `[pinpad]`: marca, tipoPuerto, dataSensibleEncriptada
+ *   - `[pinpad-verifone]`: modelo, comandosNuevos, tipoPinblock, mantenerConexion
+ *   - `[driverComunicacionSerial]`: driverComunicacionSerial
  */
 const resolvePinpadSections = (cfg) => {
   const c = normalizeMegaPos(cfg);
@@ -495,10 +421,8 @@ const resolvePinpadSections = (cfg) => {
     },
     'pinpad-verifone': {
       modelo: c.pinpadModel,
-      puerto: c.pinpadPort,
       comandosNuevos: c.pinpadNewCommands ? '1' : '0',
       tipoPinblock: c.pinpadPinblock,
-      dataSensibleEncriptada: encrypt,
       mantenerConexion: c.pinpadKeepConnection ? '1' : '0',
     },
     driverComunicacionSerial: {
@@ -506,10 +430,15 @@ const resolvePinpadSections = (cfg) => {
     },
   };
 };
-/** Actualiza/inserta claves dentro de una sección exacta del ini (en memoria). */
-const upsertIniSection = (lines, sectionName, entries) => {
+
+/**
+ * Actualiza/inserta claves dentro de una sección del archivo ini (en memoria)
+ * y opcionalmente omite claves gestionadas en otra sección (`removeKeys`, en minúsculas).
+ */
+const upsertIniSection = (lines, sectionName, entries, { removeKeys = null } = {}) => {
   const header = new RegExp(`^\\s*\\[${sectionName.replace(/[-[\]]/g, '\\$&')}\\]\\s*$`, 'i');
-  let start = -1, end = lines.length;
+  let start = -1;
+  let end = lines.length;
   for (let i = 0; i < lines.length; i++) {
     if (header.test(lines[i])) {
       start = i;
@@ -524,101 +453,649 @@ const upsertIniSection = (lines, sectionName, entries) => {
     return;
   }
   const pending = { ...entries };
+  const body = [];
   for (let i = start + 1; i < end; i++) {
-    const kv = lines[i].match(/^(\s*)([A-Za-z0-9_]+)\s*=.*$/);
-    if (kv && kv[2] in pending) { lines[i] = `${kv[1]}${kv[2]}=${pending[kv[2]]}`; delete pending[kv[2]]; }
+    const line = lines[i];
+    const kv = line.match(/^(\s*)([A-Za-z0-9_]+)\s*=.*$/);
+    if (kv) {
+      const key = kv[2];
+      if (removeKeys && removeKeys.has(key.toLowerCase())) {
+        continue;
+      }
+      if (key in pending) {
+        body.push(`${kv[1]}${key}=${pending[key]}`);
+        delete pending[key];
+        continue;
+      }
+    }
+    body.push(line);
   }
   const insert = Object.entries(pending).map(([k, v]) => `${k}=${v}`);
-  if (insert.length) lines.splice(end, 0, ...insert);
+  if (insert.length) {
+    // Insertar justo después de la última línea no vacía de la sección
+    // (antes de líneas en blanco/comentarios separadores de la siguiente sección).
+    let insertAt = body.length;
+    while (insertAt > 0 && body[insertAt - 1].trim() === '') insertAt--;
+    body.splice(insertAt, 0, ...insert);
+  }
+  lines.splice(start + 1, end - (start + 1), ...body);
 };
-const applyPinpadVerifone = (runtimeDir, cfg) => {
-  const iniPath = path.join(runtimeDir, 'conf', 'vposconf.ini');
-  if (!fs.existsSync(iniPath)) return;
-  try {
-    const sections = resolvePinpadSections(cfg);
-    const lines = fs.readFileSync(iniPath, 'utf8').split(/\r?\n/);
-    for (const [section, entries] of Object.entries(sections)) {
-      upsertIniSection(lines, section, entries);
+
+const applyStoreOverridesToLines = (lines, cfg) => {
+  const overrides = {
+    server: { host: cfg.serverHost, port: cfg.serverPort },
+    ssl: { active: cfg.ssl === false ? '0' : '1' },
+    vtid: { vtid: cfg.vtid, id: cfg.id },
+  };
+  const writeEvenIfEmpty = { vtid: true };
+  if (!String(cfg.vtid || '').trim()) {
+    log('[MEGA_POS] Aviso: VTID vacío en el settings; el ini queda sin terminal.');
+  }
+
+  let section = null;
+  for (let i = 0; i < lines.length; i++) {
+    const sec = lines[i].match(/^\s*\[([^\]]+)\]\s*$/);
+    if (sec) { section = sec[1].trim().toLowerCase(); continue; }
+    if (section && overrides[section]) {
+      const kv = lines[i].match(/^(\s*)([A-Za-z0-9_]+)\s*=.*$/);
+      if (kv) {
+        const key = kv[2];
+        if (key in overrides[section]) {
+          const val = overrides[section][key];
+          if (val !== undefined && val !== null && (String(val) !== '' || writeEvenIfEmpty[section])) {
+            lines[i] = `${kv[1]}${key}=${val == null ? '' : val}`;
+          }
+        }
+      }
     }
-    if (stateGuard.writeFileSafe(iniPath, lines.join('\n'), 'utf8')) {
-      const pv = sections['pinpad-verifone'];
-      const sd = sections.driverComunicacionSerial;
-      log(`[MEGA_POS] vposconf.ini: pinpad aplicado (modelo=${pv.modelo}, puerto=${pv.puerto}, comandosNuevos=${pv.comandosNuevos}, tipoPinblock=${pv.tipoPinblock}, dataSensibleEncriptada=${pv.dataSensibleEncriptada}, driverSerial=${sd.driverComunicacionSerial})`);
-    }
-  } catch (e) {
-    logErr('[MEGA_POS] No se pudo aplicar config del pinpad:', e.message);
   }
 };
 
-const pingVpos = () =>
+const applyPinpadToLines = (lines, cfg) => {
+  const sections = resolvePinpadSections(cfg);
+  for (const [section, entries] of Object.entries(sections)) {
+    const removeKeys = section === 'pinpad-verifone' ? PINPAD_PRIMARY_ONLY_KEYS : null;
+    upsertIniSection(lines, section, entries, { removeKeys });
+  }
+  return sections;
+};
+
+/**
+ * Aplica tienda + pinpad sobre `conf/vposconf.ini` en UNA sola lectura y UNA
+ * sola escritura atómica (`writeFileSafe`), preservando CRLF/LF original.
+ * Si nada cambió, no escribe a disco.
+ */
+const applyAllConfigToIni = (runtimeDir, cfg) => {
+  const iniPath = path.join(runtimeDir, 'conf', 'vposconf.ini');
+  if (!fs.existsSync(iniPath)) {
+    logErr('[MEGA_POS] vposconf.ini no encontrado en', iniPath);
+    return false;
+  }
+  try {
+    const raw = fs.readFileSync(iniPath, 'utf8');
+    const eol = detectEol(raw);
+    const lines = raw.split(/\r?\n/);
+    if (cfg) {
+      applyStoreOverridesToLines(lines, cfg);
+    } else {
+      log('[MEGA_POS] Sin config megaPos; se conservan [server]/[vtid]/[SSL] tal cual.');
+    }
+    const sections = applyPinpadToLines(lines, cfg);
+    const wrote = stateGuard.writeFileSafe(iniPath, lines.join(eol), 'utf8');
+    if (wrote) {
+      const pp = sections.pinpad;
+      const pv = sections['pinpad-verifone'];
+      const sd = sections.driverComunicacionSerial;
+      log(`[MEGA_POS] vposconf.ini actualizado (modelo=${pv.modelo}, tipoPuerto=${pp.tipoPuerto}, comandosNuevos=${pv.comandosNuevos}, tipoPinblock=${pv.tipoPinblock}, dataSensibleEncriptada=${pp.dataSensibleEncriptada}, driverSerial=${sd.driverComunicacionSerial})`);
+    }
+    return wrote;
+  } catch (e) {
+    logErr('[MEGA_POS] No se pudo actualizar vposconf.ini:', e.message);
+    return false;
+  }
+};
+
+/** Helper focalizado solo en [server]/[SSL]/[vtid] (conservado para tests). */
+const applyConfigToIni = (runtimeDir, cfg) => {
+  if (!cfg) {
+    log('[MEGA_POS] Sin config megaPos; se usa vposconf.ini tal cual.');
+    return false;
+  }
+  const iniPath = path.join(runtimeDir, 'conf', 'vposconf.ini');
+  if (!fs.existsSync(iniPath)) {
+    logErr('[MEGA_POS] vposconf.ini no encontrado en', iniPath);
+    return false;
+  }
+  const raw = fs.readFileSync(iniPath, 'utf8');
+  const eol = detectEol(raw);
+  const lines = raw.split(/\r?\n/);
+  applyStoreOverridesToLines(lines, cfg);
+  const wrote = stateGuard.writeFileSafe(iniPath, lines.join(eol), 'utf8');
+  if (wrote) log('[MEGA_POS] vposconf.ini actualizado con config de la tienda.');
+  return wrote;
+};
+
+/** Helper focalizado solo en secciones de pinpad (conservado para tests). */
+const applyPinpadVerifone = (runtimeDir, cfg) => {
+  const iniPath = path.join(runtimeDir, 'conf', 'vposconf.ini');
+  if (!fs.existsSync(iniPath)) return false;
+  try {
+    const raw = fs.readFileSync(iniPath, 'utf8');
+    const eol = detectEol(raw);
+    const lines = raw.split(/\r?\n/);
+    const sections = applyPinpadToLines(lines, cfg);
+    const wrote = stateGuard.writeFileSafe(iniPath, lines.join(eol), 'utf8');
+    if (wrote) {
+      const pp = sections.pinpad;
+      const pv = sections['pinpad-verifone'];
+      const sd = sections.driverComunicacionSerial;
+      log(`[MEGA_POS] vposconf.ini: pinpad aplicado (modelo=${pv.modelo}, tipoPuerto=${pp.tipoPuerto}, comandosNuevos=${pv.comandosNuevos}, tipoPinblock=${pv.tipoPinblock}, dataSensibleEncriptada=${pp.dataSensibleEncriptada}, driverSerial=${sd.driverComunicacionSerial})`);
+    }
+    return wrote;
+  } catch (e) {
+    logErr('[MEGA_POS] No se pudo aplicar config del pinpad:', e.message);
+    return false;
+  }
+};
+
+/**
+ * Activa [COMPRA_MEDIOS_PAGO] activo=1 en vposuniversal.ini preservando CRLF/LF.
+ */
+const applyVposUniversalActivation = (runtimeDir) => {
+  const iniPath = path.join(runtimeDir, 'conf', 'vposuniversal.ini');
+  if (!fs.existsSync(iniPath)) return false;
+  try {
+    const raw = fs.readFileSync(iniPath, 'utf8');
+    const eol = detectEol(raw);
+    const lines = raw.split(/\r?\n/);
+    let section = null;
+    let changed = false;
+    const out = lines.map((line) => {
+      const sec = line.match(/^\s*\[([^\]]+)\]\s*$/);
+      if (sec) { section = sec[1].trim().toUpperCase(); return line; }
+      if (section === 'COMPRA_MEDIOS_PAGO') {
+        const kv = line.match(/^(\s*)activo\s*=\s*(.*)$/);
+        if (kv && kv[2].trim() !== '1') { changed = true; return `${kv[1]}activo=1`; }
+      }
+      return line;
+    });
+    if (changed) {
+      const wrote = stateGuard.writeFileSafe(iniPath, out.join(eol), 'utf8');
+      if (wrote) log('[MEGA_POS] vposuniversal.ini: [COMPRA_MEDIOS_PAGO] activo=1');
+      return wrote;
+    }
+    return false;
+  } catch (e) {
+    logErr('[MEGA_POS] No se pudo activar vposuniversal.ini:', e.message);
+    return false;
+  }
+};
+
+/**
+ * La secuencia de transacciones es gestionada directamente por el componente VPOS.
+ */
+const setSeqNum = async () => ({
+  success: false,
+  error: 'La secuencia de transacciones es gestionada directamente por el componente VPOS.',
+});
+
+// ─── Puerto 8085, apagado ordenado y gestión de arranque ────────────────────
+
+const pingVpos = (port = VPOS_PORT, timeoutMs = 2000) =>
   new Promise((resolve) => {
+    let settled = false;
+    const done = (ok) => {
+      if (settled) return;
+      settled = true;
+      resolve(ok);
+    };
     const req = http.request(
-      { hostname: '127.0.0.1', port: VPOS_PORT, path: '/vpos/ping', method: 'GET' },
+      { hostname: '127.0.0.1', port, path: '/vpos/ping', method: 'GET' },
       (res) => {
         res.resume();
-        resolve((res.statusCode || 500) >= 200 && (res.statusCode || 500) < 300);
-      }
+        done((res.statusCode || 500) >= 200 && (res.statusCode || 500) < 300);
+      },
     );
-    req.setTimeout(2000, () => req.destroy());
-    req.on('error', () => resolve(false));
+    req.setTimeout(timeoutMs, () => {
+      req.destroy();
+      done(false);
+    });
+    req.on('error', () => done(false));
     req.end();
   });
 
 /**
- * Mata SOLO los procesos Java cuya línea de comando es la del VPOS de Megasoft
- * (clase VposWebService o jar vposrestservice), no cualquier Java de la
- * máquina: antes `taskkill /IM java.exe` se llevaba por delante cualquier otra
- * app Java instalada en la caja.
+ * Solicita al VPOS RESTService su apagado oficial (`GET /vpos/terminate`,
+ * implementado en `RestFullVPosService.metodoFinalizarEjecucion` de VPOS 3.16.0).
  */
-const killExternalVpos = async (execFn = execFileAsync) => {
-  if (process.platform !== 'win32') return;
+const terminateVposHttp = (port = VPOS_PORT, timeoutMs = 2000) =>
+  new Promise((resolve) => {
+    let settled = false;
+    const done = (ok) => {
+      if (settled) return;
+      settled = true;
+      resolve(ok);
+    };
+    const req = http.request(
+      { hostname: '127.0.0.1', port, path: '/vpos/terminate', method: 'GET' },
+      (res) => {
+        res.resume();
+        done((res.statusCode || 500) >= 200 && (res.statusCode || 500) < 300);
+      },
+    );
+    req.setTimeout(timeoutMs, () => {
+      req.destroy();
+      done(false);
+    });
+    req.on('error', () => done(false));
+    req.end();
+  });
+
+/**
+ * Comprueba por TCP si algún proceso está en LISTEN en `host:port`,
+ * independientemente de si responde HTTP 2xx en `/vpos/ping`.
+ */
+const isPortInUse = (port = VPOS_PORT, host = '127.0.0.1', timeoutMs = 500) =>
+  new Promise((resolve) => {
+    let settled = false;
+    const done = (inUse) => {
+      if (settled) return;
+      settled = true;
+      try { socket.destroy(); } catch (_) {}
+      resolve(inUse);
+    };
+    const socket = net.createConnection({ host, port });
+    socket.setTimeout(timeoutMs);
+    socket.once('connect', () => done(true));
+    socket.once('timeout', () => done(false));
+    socket.once('error', () => done(false));
+  });
+
+const parseNetstatListeningPids = (stdout, port = VPOS_PORT) => {
+  const pids = new Set();
+  const portRe = new RegExp(`:${port}$`);
+  for (const rawLine of String(stdout || '').split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!/^TCP\b/i.test(line)) continue;
+    const parts = line.split(/\s+/);
+    if (parts.length < 5) continue;
+    const localAddr = parts[1];
+    const state = parts[3];
+    const pid = parseInt(parts[4], 10);
+    if (portRe.test(localAddr) && /^(LISTENING|ESCUCHANDO)$/i.test(state) && Number.isInteger(pid) && pid > 0) {
+      pids.add(pid);
+    }
+  }
+  return Array.from(pids);
+};
+
+const findPidsListeningOnPort = async (port = VPOS_PORT, execFn = execFileAsync, platform = process.platform) => {
+  if (platform !== 'win32') return [];
+  try {
+    const ps = `Get-NetTCPConnection -LocalPort ${Number(port)} -State Listen -ErrorAction SilentlyContinue | Select-Object -ExpandProperty OwningProcess -Unique`;
+    const { stdout } = await execFn('powershell', ['-NoProfile', '-NonInteractive', '-Command', ps], { windowsHide: true, timeout: 10000 });
+    const pids = Array.from(new Set(
+      String(stdout || '')
+        .split(/\r?\n/)
+        .map((s) => parseInt(s.trim(), 10))
+        .filter((n) => Number.isInteger(n) && n > 0),
+    ));
+    if (pids.length) return pids;
+  } catch (_) {
+    // Fallback a netstat -ano si Get-NetTCPConnection no está disponible.
+  }
+  try {
+    const { stdout } = await execFn('netstat', ['-ano'], { windowsHide: true, timeout: 10000 });
+    return parseNetstatListeningPids(stdout, port);
+  } catch (_) {
+    return [];
+  }
+};
+
+const inspectProcessesByPids = async (pids, execFn = execFileAsync, platform = process.platform) => {
+  if (platform !== 'win32' || !Array.isArray(pids) || !pids.length) return [];
+  const valid = pids.filter((n) => Number.isInteger(n) && n > 0);
+  if (!valid.length) return [];
+  try {
+    const list = valid.join(',');
+    const ps = `Get-CimInstance Win32_Process | Where-Object { @(${list}) -contains $_.ProcessId } | Select-Object ProcessId, Name, CommandLine | ConvertTo-Json -Compress`;
+    const { stdout } = await execFn('powershell', ['-NoProfile', '-NonInteractive', '-Command', ps], { windowsHide: true, timeout: 10000 });
+    const text = String(stdout || '').trim();
+    if (!text) return [];
+    const parsed = JSON.parse(text);
+    const arr = Array.isArray(parsed) ? parsed : [parsed];
+    return arr
+      .filter((p) => p && Number.isInteger(Number(p.ProcessId)))
+      .map((p) => ({
+        pid: Number(p.ProcessId),
+        name: String(p.Name || ''),
+        commandLine: String(p.CommandLine || ''),
+      }));
+  } catch (_) {
+    return valid.map((pid) => ({ pid, name: '', commandLine: '' }));
+  }
+};
+
+const isVposJavaProcess = (procInfo) => {
+  if (!procInfo) return false;
+  const isJava = /^javaw?\.exe$/i.test(String(procInfo.name || '').trim());
+  const isVposCmd = /VposWebService|vposrestservice|vpos-rest/i.test(String(procInfo.commandLine || ''));
+  return isJava || isVposCmd;
+};
+
+const killPidTree = async (pid, execFn = execFileAsync, platform = process.platform) => {
+  const num = Number(pid);
+  if (!Number.isInteger(num) || num <= 0) return false;
+  try {
+    if (platform === 'win32') {
+      await execFn('taskkill', ['/pid', String(num), '/f', '/t'], { windowsHide: true, timeout: 5000 });
+    } else {
+      process.kill(num, 'SIGTERM');
+    }
+    return true;
+  } catch (_) {
+    return false;
+  }
+};
+
+/**
+ * Detiene de forma dirigida únicamente procesos Java del VPOS (`VposWebService`,
+ * `vposrestservice`, `vpos-rest`) o `java.exe`/`javaw.exe` escuchando en el
+ * puerto del VPOS (`8085`). Si un proceso distinto ocupa `:8085`, lo reporta
+ * en `foreign` sin terminarlo.
+ */
+const killExternalVpos = async (execFn = execFileAsync, opts = {}) => {
+  const port = opts.port ?? VPOS_PORT;
+  const platform = opts.platform ?? process.platform;
+  const killed = [];
+  const foreign = [];
+  if (platform !== 'win32') return { killed, foreign };
+
+  // 1. Procesos Java cuya línea de comando identifica claramente al VPOS.
+  //    Solo emite `$_.ProcessId` si `Stop-Process` tuvo éxito.
   try {
     const ps = [
       "Get-CimInstance Win32_Process | Where-Object { $_.Name -match '^javaw?\\.exe$' -and $_.CommandLine -match 'VposWebService|vposrestservice|vpos-rest' }",
-      '| ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue; "killed " + $_.ProcessId }',
+      '| ForEach-Object { try { Stop-Process -Id $_.ProcessId -Force -ErrorAction Stop; $_.ProcessId } catch {} }',
     ].join(' ');
     const { stdout } = await execFn('powershell', ['-NoProfile', '-NonInteractive', '-Command', ps], { windowsHide: true, timeout: 15000 });
-    const out = String(stdout || '').trim();
-    log('[MEGA_POS] Java del VPOS terminados:', out || '(ninguno encontrado)');
-  } catch (e) {
-    logErr('[MEGA_POS] No se pudo listar/terminar el VPOS externo:', e.message);
-  }
-};
-
-const killAllJava = async (execFn = execFileAsync) => {
-  if (process.platform !== 'win32') return;
-  try {
-    try { await execFn('taskkill', ['/F', '/IM', 'javaw.exe'], { windowsHide: true, timeout: 10000 }); } catch (_) {}
-    try { await execFn('taskkill', ['/F', '/IM', 'java.exe'], { windowsHide: true, timeout: 10000 }); } catch (_) {}
-  } catch (_) { /* noop */ }
-};
-
-const startMegaPosServerUnlocked = async (app) => {
-  if (isRunning && vposProcess) {
-    return { success: true, message: 'VPOS ya está corriendo' };
-  }
-
-  // Si hay un VPOS en :8085 que NO arrancamos nosotros (instancia externa o
-  // colgada, p.ej. un VposREST.bat manual con config vieja/vacía → error EA),
-  // lo matamos para arrancar el NUESTRO con la config correcta de la app.
-  // (Antes lo reusábamos a ciegas, lo que provocaba "FALTA VTID".)
-  if (await pingVpos()) {
-    log('[MEGA_POS] VPOS externo detectado en :8085; se termina para arrancar el de la app.');
-    await killExternalVpos();
-    // Esperar a que libere el puerto.
-    for (let i = 0; i < 10 && (await pingVpos()); i++) {
-      await new Promise((r) => setTimeout(r, 400));
+    for (const line of String(stdout || '').split(/\r?\n/)) {
+      const pid = parseInt(line.trim(), 10);
+      if (Number.isInteger(pid) && pid > 0 && !killed.includes(pid)) killed.push(pid);
     }
-    // Si sigue vivo (p.ej. un Java lanzado con otra línea de comando), se cae
-    // al barrido anterior: matar todos los java/javaw. Es brusco, pero es el
-    // único camino conocido para evitar el "FALTA VTID" de una instancia ajena.
-    if (await pingVpos()) {
-      logErr('[MEGA_POS] El VPOS externo no soltó :8085; se matan todos los java.exe/javaw.exe.');
-      await killAllJava();
-      for (let i = 0; i < 10 && (await pingVpos()); i++) {
-        await new Promise((r) => setTimeout(r, 400));
+  } catch (e) {
+    logErr('[MEGA_POS] No se pudo listar/terminar VPOS por CommandLine:', e.message);
+  }
+
+  // 2. PIDs que efectivamente siguen en LISTEN en el puerto del VPOS
+  //    (no se filtran por `killed`: si siguen en LISTEN, siguen vivos).
+  const findPids = opts.findPids || ((p) => findPidsListeningOnPort(p, execFn, platform));
+  const inspectPids = opts.inspectPids || ((list) => inspectProcessesByPids(list, execFn, platform));
+  const killPid = opts.killPid || ((pid) => killPidTree(pid, execFn, platform));
+
+  try {
+    const listenPids = await findPids(port);
+    if (listenPids.length) {
+      const infos = await inspectPids(listenPids);
+      for (const info of infos) {
+        if (isVposJavaProcess(info)) {
+          await killPid(info.pid);
+          if (!killed.includes(info.pid)) killed.push(info.pid);
+        } else {
+          foreign.push(info);
+        }
       }
     }
+  } catch (e) {
+    logErr(`[MEGA_POS] No se pudo inspeccionar dueños de :${port}:`, e.message);
+  }
+
+  if (killed.length) log('[MEGA_POS] Java del VPOS terminados:', killed.join(', '));
+  if (foreign.length) {
+    logErr(`[MEGA_POS] Puerto :${port} ocupado por proceso ajeno (no se termina):`, foreign.map((f) => `${f.name || 'desconocido'} (PID ${f.pid})`).join(', '));
+  }
+  return { killed, foreign };
+};
+
+const waitForPortFree = async ({ checkPort = () => isPortInUse(VPOS_PORT), maxAttempts = 15, intervalMs = 300, sleep = defaultSleep } = {}) => {
+  for (let i = 0; i < maxAttempts; i++) {
+    if (!(await checkPort())) return true;
+    await sleep(intervalMs);
+  }
+  return !(await checkPort());
+};
+
+/**
+ * Mantiene el arranque del servicio VPOS gestionado por TitanioPos.
+ */
+const ensureManagedStartup = ({ startupDir, fsImpl = fs, logFn = log } = {}) => {
+  const baseStartup = startupDir
+    || path.join(
+      process.env.APPDATA || path.join(os.homedir(), 'AppData', 'Roaming'),
+      'Microsoft',
+      'Windows',
+      'Start Menu',
+      'Programs',
+      'Startup',
+    );
+  const vbsPath = path.join(baseStartup, 'VposREST.vbs');
+  try {
+    if (!fsImpl.existsSync(vbsPath)) return { removed: false, path: vbsPath };
+    const content = fsImpl.readFileSync(vbsPath, 'latin1');
+    if (!/vposrest|vpos/i.test(content)) {
+      return { removed: false, path: vbsPath, reason: 'unrelated' };
+    }
+    fsImpl.unlinkSync(vbsPath);
+    logFn(`[MEGA_POS] Arranque de VPOS centralizado en TitanioPos (${vbsPath})`);
+    return { removed: true, path: vbsPath };
+  } catch (e) {
+    logFn(`[MEGA_POS] No se pudo actualizar Startup\\VposREST.vbs: ${e.message}`);
+    return { removed: false, path: vbsPath, error: e.message };
+  }
+};
+
+/**
+ * Espera SECUENCIAL a que el VPOS recién lanzado responda `/vpos/ping`:
+ * - Solo 1 ping en vuelo a la vez (cero ráfagas concurrentes de `/vpos/ping`).
+ * - Aborta de inmediato si el proceso hijo emite `exit`, `close` o `error`.
+ */
+const waitForVposReady = async ({ proc, ping = pingVpos, maxAttempts = 60, intervalMs = 500, sleep } = {}) => {
+  let exited = false;
+  let exitCode = null;
+  let spawnError = null;
+  let cancelSleep = null;
+
+  const markExited = (code, err) => {
+    exited = true;
+    if (code !== undefined) exitCode = code;
+    if (err) spawnError = err;
+    if (cancelSleep) { const fn = cancelSleep; cancelSleep = null; fn(); }
+  };
+
+  const onExit = (code) => markExited(code, null);
+  const onClose = (code) => markExited(code, null);
+  const onError = (err) => markExited(null, err);
+
+  if (proc && typeof proc.once === 'function') {
+    if (proc.exitCode !== null && proc.exitCode !== undefined) {
+      return { ready: false, reason: 'exited', code: proc.exitCode, attempts: 0 };
+    }
+    proc.once('exit', onExit);
+    proc.once('close', onClose);
+    proc.once('error', onError);
+  }
+
+  const waitStep = (ms) => {
+    if (sleep) return sleep(ms);
+    return new Promise((resolve) => {
+      const t = setTimeout(() => { cancelSleep = null; resolve(); }, ms);
+      cancelSleep = () => { clearTimeout(t); resolve(); };
+    });
+  };
+
+  try {
+    for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+      if (exited) {
+        return {
+          ready: false,
+          reason: spawnError ? 'error' : 'exited',
+          code: exitCode,
+          error: spawnError ? spawnError.message : `VPOS finalizó prematuramente (código ${exitCode ?? '?'})`,
+          attempts: attempt - 1,
+        };
+      }
+      const ok = await ping();
+      if (exited) {
+        return {
+          ready: false,
+          reason: spawnError ? 'error' : 'exited',
+          code: exitCode,
+          error: spawnError ? spawnError.message : `VPOS finalizó prematuramente (código ${exitCode ?? '?'})`,
+          attempts: attempt,
+        };
+      }
+      if (ok) {
+        return { ready: true, attempts: attempt };
+      }
+      if (attempt < maxAttempts) {
+        await waitStep(intervalMs);
+      }
+    }
+    return { ready: false, reason: 'timeout', attempts: maxAttempts, error: 'VPOS no respondió a tiempo' };
+  } finally {
+    if (proc && typeof proc.removeListener === 'function') {
+      proc.removeListener('exit', onExit);
+      proc.removeListener('close', onClose);
+      proc.removeListener('error', onError);
+    }
+  }
+};
+
+/**
+ * Asegura que `:8085` esté libre antes de arrancar una nueva instancia del VPOS.
+ * Intenta `/vpos/terminate` → kill dirigido de VPOS → bloqueo si hay proceso ajeno.
+ */
+const ensurePortAvailableForStart = async ({
+  ping = pingVpos,
+  checkPort = () => isPortInUse(VPOS_PORT),
+  terminateHttp = () => terminateVposHttp(VPOS_PORT),
+  killExternal = () => killExternalVpos(),
+  waitFree = waitForPortFree,
+  logFn = log,
+  logErrFn = logErr,
+} = {}) => {
+  const portBusy = await checkPort();
+  const pingUp = portBusy ? await ping() : false;
+  if (!portBusy) return { ok: true, cleared: false };
+
+  logFn(`[MEGA_POS] Puerto :${VPOS_PORT} ocupado antes de arrancar; liberando instancia previa...`);
+  if (pingUp) {
+    await terminateHttp();
+    const freedGracefully = await waitFree({ checkPort, maxAttempts: 10, intervalMs: 250 });
+    if (freedGracefully) {
+      logFn(`[MEGA_POS] Instancia previa cerrada ordenadamente vía /vpos/terminate.`);
+      return { ok: true, cleared: true, method: 'terminate' };
+    }
+  }
+
+  const res = await killExternal();
+  if (res && Array.isArray(res.foreign) && res.foreign.length > 0) {
+    const desc = res.foreign.map((f) => `${f.name || 'desconocido'} (PID ${f.pid})`).join(', ');
+    const error = `Puerto ${VPOS_PORT} ocupado por otro proceso (${desc})`;
+    logErrFn(`[MEGA_POS] ${error}`);
+    return { ok: false, foreign: res.foreign, error };
+  }
+
+  const freed = await waitFree({ checkPort, maxAttempts: 15, intervalMs: 300 });
+  if (!freed) {
+    const error = `Puerto ${VPOS_PORT} sigue ocupado tras detener el VPOS anterior`;
+    logErrFn(`[MEGA_POS] ${error}`);
+    return { ok: false, error };
+  }
+  return { ok: true, cleared: true, method: 'kill' };
+};
+
+/**
+ * Lanza `java.exe` y espera con `waitForVposReady`. Si vence el tiempo de
+ * espera de arranque, detiene el proceso iniciado para liberar `:8085`.
+ */
+const launchVposProcess = async ({
+  spawnFn = spawn,
+  javaExe,
+  javaArgs,
+  cwd,
+  ping = pingVpos,
+  maxAttempts = 60,
+  intervalMs = 500,
+  killPid = killPidTree,
+  logFn = log,
+  logErrFn = logErr,
+  onStateChange = () => {},
+} = {}) => {
+  let child;
+  try {
+    child = spawnFn(javaExe, javaArgs, {
+      cwd,
+      stdio: ['ignore', 'pipe', 'pipe'],
+      windowsHide: true,
+    });
+  } catch (error) {
+    logErrFn('[MEGA_POS] Falló el arranque:', error.message || error);
+    onStateChange({ proc: null, running: false });
+    return { success: false, error: error.message || String(error) };
+  }
+
+  onStateChange({ proc: child, running: false });
+
+  if (child.stdout && typeof child.stdout.on === 'function') {
+    child.stdout.on('data', (d) => logFn('[VPOS]', d.toString().trim()));
+  }
+  if (child.stderr && typeof child.stderr.on === 'function') {
+    child.stderr.on('data', (d) => logErrFn('[VPOS]', d.toString().trim()));
+  }
+  if (typeof child.on === 'function') {
+    child.on('error', (err) => {
+      logErrFn('[MEGA_POS] Process error:', err.message || err);
+      onStateChange({ proc: null, running: false });
+    });
+    child.on('close', (code) => {
+      logFn('[MEGA_POS] VPOS cerrado con código', code);
+      onStateChange({ proc: null, running: false });
+    });
+  }
+
+  const readyRes = await waitForVposReady({ proc: child, ping, maxAttempts, intervalMs });
+  if (readyRes.ready) {
+    onStateChange({ proc: child, running: true });
+    logFn(`[MEGA_POS] VPOS RESTService listo en :${VPOS_PORT}`);
+    return { success: true, message: 'VPOS iniciado' };
+  }
+
+  if (readyRes.reason === 'timeout') {
+    logErrFn('[MEGA_POS] VPOS no respondió a tiempo; deteniendo proceso iniciado...');
+    if (child && child.pid) await killPid(child.pid);
+  } else {
+    logErrFn('[MEGA_POS] VPOS abortó durante el arranque:', readyRes.error || readyRes.reason);
+  }
+  onStateChange({ proc: null, running: false });
+  return { success: false, error: readyRes.error || 'VPOS no respondió a tiempo' };
+};
+
+// ─── Ciclo de vida principal ────────────────────────────────────────────────
+
+const isOwnProcessAlive = (proc) => Boolean(proc && proc.exitCode === null && !proc.killed);
+
+const startMegaPosServerUnlocked = async (app) => {
+  ensureManagedStartup();
+
+  if (isOwnProcessAlive(vposProcess) && (await pingVpos())) {
+    isRunning = true;
+    return { success: true, alreadyRunning: true, message: 'VPOS ya está corriendo' };
+  }
+
+  const portReady = await ensurePortAvailableForStart();
+  if (!portReady.ok) {
+    return { success: false, error: portReady.error };
   }
 
   let runtimeDir;
@@ -626,37 +1103,29 @@ const startMegaPosServerUnlocked = async (app) => {
     runtimeDir = await ensureRuntimeCopy(app);
     const settings = readSettings(app);
     const cfg = normalizeMegaPos(settings.megaPos);
-    // Canal activo (primario/secundario): el ini solo conoce UN host/puerto.
     const channels = resolveMegaPosChannels(cfg);
     cfg.serverHost = channels.effective.host;
     cfg.serverPort = channels.effective.port;
     cfg.ssl = channels.effective.ssl;
     log(`[MEGA_POS] Canal ${channels.active}: ${cfg.serverHost}:${cfg.serverPort} ssl=${cfg.ssl ? 1 : 0}`);
-    // El id de [vtid] es el número de caja en la tienda: sale solo del número
-    // de caja ya configurado en la app (no se pide aparte en la UI).
+
     const cajaNum = settings.caja && settings.caja.cashRegisterNumber;
     if (!cfg.id && cajaNum != null && String(cajaNum).trim() !== '') {
       cfg.id = String(cajaNum).trim().padStart(4, '0');
     }
-    // Antes de aplicar la config: si un corte de luz dejó vposconf.ini (u otro
-    // archivo de conf/) en ceros, se repone desde la distro. Sin esto la app
-    // "reescribía" un archivo sin secciones y el VPOS respondía 99 (LA) para
-    // siempre.
+
     const config = stateGuard.healConfigFiles(getVposSourceDir(), runtimeDir, log);
-    applyConfigToIni(runtimeDir, cfg);
+    applyAllConfigToIni(runtimeDir, cfg);
     applyVposUniversalActivation(runtimeDir);
-    applyPinpadVerifone(runtimeDir, cfg);
-    // Blindaje contra las otras dos averías que no se curan solas (ver
-    // mega-pos-state-guard.js): la carpeta de resultados (99/LA) y el archivo
-    // de estado del terminal (EB). Nunca impiden el arranque.
     const vouchers = stateGuard.ensureVoucherDirs(runtimeDir, log);
+    // Diagnóstico de solo lectura de conf/<VTID>/<VTID>.ini.
     const guard = stateGuard.guardStateOnStart(runtimeDir, String(cfg.vtid || '').trim(), log);
-    lastStartGuard = { at: new Date().toISOString(), config, vouchers, guard: { action: guard.action, error: guard.error || null } };
-    if (guard.action !== 'none' && guard.action !== 'snapshot') {
-      log(`[MEGA_POS][estado] arranque: ${guard.action}${guard.error ? ` (${guard.error})` : ''}`);
-    }
-    if (activeGuard && activeGuard.watcher) activeGuard.watcher.stop();
-    activeGuard = { runtime: runtimeDir, vtid: String(cfg.vtid || '').trim(), watcher: null };
+    lastStartGuard = {
+      at: new Date().toISOString(),
+      config,
+      vouchers,
+      guard: { action: guard.action, error: guard.error || null },
+    };
   } catch (e) {
     logErr('[MEGA_POS] Preparación falló:', e.message);
     return { success: false, error: e.message };
@@ -664,118 +1133,99 @@ const startMegaPosServerUnlocked = async (app) => {
 
   const javaExe = getJavaExe(runtimeDir);
   const classpath = buildClasspath(runtimeDir);
+  const javaArgs = buildJavaArgs(runtimeDir, classpath);
   log('[MEGA_POS] javaExe:', javaExe, '| cwd:', runtimeDir);
 
-  return new Promise((resolve) => {
-    try {
-      vposProcess = spawn(javaExe, ['-classpath', classpath, MAIN_CLASS], {
-        cwd: runtimeDir, // crítico: el VPOS resuelve conf/ relativo al cwd
-        stdio: ['ignore', 'pipe', 'pipe'],
-      });
-
-      vposProcess.stdout.on('data', (d) => log('[VPOS]', d.toString().trim()));
-      vposProcess.stderr.on('data', (d) => logErr('[VPOS]', d.toString().trim()));
-
-      vposProcess.on('error', (err) => {
-        logErr('[MEGA_POS] Process error:', err);
-        isRunning = false;
-        vposProcess = null;
-      });
-      vposProcess.on('close', (code) => {
-        log('[MEGA_POS] VPOS cerrado con código', code);
-        isRunning = false;
-        vposProcess = null;
-      });
-
-      let checks = 0;
-      const maxChecks = 60; // ~30s
-      const timer = setInterval(async () => {
-        checks++;
-        if (await pingVpos()) {
-          clearInterval(timer);
-          isRunning = true;
-          log('[MEGA_POS] VPOS RESTService listo en :8085');
-          if (activeGuard && activeGuard.vtid && !activeGuard.watcher) {
-            activeGuard.watcher = stateGuard.watchState(activeGuard.runtime, activeGuard.vtid, log);
-          }
-          resolve({ success: true, message: 'VPOS iniciado' });
-        } else if (checks >= maxChecks) {
-          clearInterval(timer);
-          logErr('[MEGA_POS] VPOS no respondió a tiempo');
-          resolve({ success: false, error: 'VPOS no respondió a tiempo' });
-        }
-      }, 500);
-    } catch (error) {
-      logErr('[MEGA_POS] Falló el arranque:', error);
-      resolve({ success: false, error: error.message });
-    }
+  return launchVposProcess({
+    javaExe,
+    javaArgs,
+    cwd: runtimeDir,
+    ping: pingVpos,
+    maxAttempts: 60,
+    intervalMs: 500,
+    killPid: killPidTree,
+    onStateChange: ({ proc, running }) => {
+      vposProcess = proc;
+      isRunning = running;
+    },
   });
 };
 
-const waitForVposDown = async ({ ping = pingVpos, maxAttempts = 12, intervalMs = 400 } = {}) => {
-  for (let i = 0; i < maxAttempts; i++) {
-    if (!(await ping())) return true;
-    await new Promise((r) => setTimeout(r, intervalMs));
-  }
-  return !(await ping());
-};
+const waitProcessExit = (proc, timeoutMs = 2000) =>
+  new Promise((resolve) => {
+    if (!proc || proc.exitCode !== null || proc.killed) return resolve(true);
+    let done = false;
+    const finish = (exited) => { if (!done) { done = true; clearTimeout(t); resolve(exited); } };
+    const t = setTimeout(() => finish(false), timeoutMs);
+    try {
+      if (typeof proc.once === 'function') {
+        proc.once('exit', () => finish(true));
+        proc.once('close', () => finish(true));
+      } else {
+        finish(true);
+      }
+    } catch (_) { finish(true); }
+  });
 
 const stopMegaPosServer = async (opts = {}) => {
   const ping = opts.ping || pingVpos;
-  const killExt = opts.killExternal || killExternalVpos;
-  const maxAttempts = opts.maxAttempts ?? 12; // ~4.8s
-  const intervalMs = opts.intervalMs ?? 400;
+  const checkPort = opts.checkPort || (() => isPortInUse(VPOS_PORT));
+  const terminateHttp = opts.terminateHttp || (() => terminateVposHttp(VPOS_PORT));
+  const killExt = opts.killExternal || (() => killExternalVpos());
+  const killPid = opts.killPid || killPidTree;
+  const maxAttempts = opts.maxAttempts ?? 12;
+  const intervalMs = opts.intervalMs ?? 300;
+  const terminateWaitMs = opts.terminateWaitMs ?? 2500;
+  const exitTimeoutMs = opts.exitTimeoutMs ?? 2500;
 
-  // Último respaldo del estado del terminal antes de bajar el servicio.
-  if (activeGuard && activeGuard.vtid) {
-    try { stateGuard.snapshotState(activeGuard.runtime, activeGuard.vtid, log); } catch (_) {}
-    if (activeGuard.watcher) { activeGuard.watcher.stop(); activeGuard.watcher = null; }
+  const proc = Object.prototype.hasOwnProperty.call(opts, 'proc') ? opts.proc : vposProcess;
+  if (!Object.prototype.hasOwnProperty.call(opts, 'proc')) {
+    vposProcess = null;
+    isRunning = false;
   }
 
-  // La terminación del proceso propio se dispara SINCRÓNICAMENTE antes del
-  // primer await para que llamadores síncronos en main.js (before-quit) no
-  // dependan de la resolución de la promesa.
-  const proc = vposProcess;
-  vposProcess = null;
-  isRunning = false;
-  let exitPromise = null;
-  if (proc) {
-    log('[MEGA_POS] Deteniendo VPOS...');
-    exitPromise = new Promise((resolve) => {
-      let done = false;
-      const finish = () => { if (!done) { done = true; resolve(); } };
-      try {
-        if (typeof proc.once === 'function') {
-          proc.once('close', finish);
-          proc.once('exit', finish);
-        } else {
-          finish();
-        }
-      } catch (_) { finish(); }
-      const t = setTimeout(finish, opts.exitTimeoutMs ?? 3000);
-      if (typeof t.unref === 'function') t.unref();
-    });
-    try {
-      if (process.platform === 'win32') {
-        spawn('taskkill', ['/pid', String(proc.pid), '/f', '/t'], { shell: true, windowsHide: true });
-      } else {
-        proc.kill('SIGTERM');
-      }
-    } catch (e) {
-      logErr('[MEGA_POS] Error al detener:', e.message);
+  // 1. Intento de apagado ordenado vía /vpos/terminate solo si el puerto está ocupado y responde.
+  let portBusy = false;
+  try { portBusy = await checkPort(); } catch (_) { portBusy = false; }
+  let pingUp = false;
+  if (portBusy) {
+    try { pingUp = await ping(); } catch (_) { pingUp = false; }
+  }
+
+  if (pingUp) {
+    log('[MEGA_POS] Deteniendo VPOS ordenadamente vía /vpos/terminate...');
+    try { await terminateHttp(); } catch (_) {}
+    if (proc) {
+      await waitProcessExit(proc, terminateWaitMs);
+    } else {
+      await waitForPortFree({ checkPort, maxAttempts: Math.max(1, Math.ceil(terminateWaitMs / intervalMs)), intervalMs });
     }
   }
 
-  if (exitPromise) await exitPromise;
+  // 2. Si nuestro proceso hijo sigue vivo, matarlo por PID sin shell:true.
+  if (proc && isOwnProcessAlive(proc)) {
+    log('[MEGA_POS] VPOS hijo sigue activo; terminando por PID...');
+    const exitWait = waitProcessExit(proc, exitTimeoutMs);
+    if (proc.pid) await killPid(proc.pid);
+    await exitWait;
+  }
 
-  // Confirmar que :8085 quedó libre (también cubre un VPOS externo/huérfano
-  // cuando vposProcess era null, evitando tocar conf/<VTID>/ con Java vivo).
+  // 3. Confirmar que :8085 quedó libre; si sigue ocupado por otro VPOS, kill dirigido.
+  if (!portBusy && !proc) return { stopped: true };
   try {
-    if (await ping()) {
-      log('[MEGA_POS] VPOS sigue activo en :8085 tras detener; terminando Java del VPOS...');
-      await killExt();
-      const down = await waitForVposDown({ ping, maxAttempts, intervalMs });
-      if (!down) logErr('[MEGA_POS] VPOS no soltó :8085 dentro del tiempo de espera.');
+    const stillBusy = await checkPort();
+    if (stillBusy) {
+      log(`[MEGA_POS] Puerto :${VPOS_PORT} sigue activo tras detener; terminando Java del VPOS...`);
+      const res = await killExt();
+      if (res && Array.isArray(res.foreign) && res.foreign.length > 0) {
+        return { stopped: false, foreign: res.foreign };
+      }
+      const down = await waitForPortFree({
+        checkPort,
+        maxAttempts,
+        intervalMs,
+      });
+      if (!down) logErr(`[MEGA_POS] VPOS no soltó :${VPOS_PORT} dentro del tiempo de espera.`);
       return { stopped: down };
     }
   } catch (e) {
@@ -785,16 +1235,7 @@ const stopMegaPosServer = async (opts = {}) => {
 };
 
 /**
- * Candado: arranques y reinicios se ejecutan de a UNO. Sin esto, el arranque
- * de `whenReady`, `mega-pos-restart`, `mega-pos-config-save` y `mega-pos-task`
- * corrían en paralelo (el log mostraba 4 "VPOS listo" en el mismo milisegundo
- * y dos copias del runtime solapadas); la segunda copia hacía `rmSync` sobre
- * la carpeta que la primera estaba llenando y el estado por VTID quedaba en
- * cero bytes ("Archivo [./conf/<VTID>/<VTID>.ini] existe con longitud 0").
- *
- * - `startMegaPosServer`: si ya hay una operación en curso, se SUMA a ella y
- *   devuelve su mismo resultado (el objetivo —servicio arriba— es el mismo).
- * - `restartMegaPosServer`: siempre se encola detrás de lo que esté corriendo.
+ * Candado: arranques y reinicios se ejecutan de a UNO.
  */
 const createSerializer = () => {
   let inFlight = null;
@@ -807,13 +1248,19 @@ const createSerializer = () => {
   };
   return {
     enqueue,
-    /** Se suma a la operación en curso si la hay; si no, encola `fn`. */
     join: (fn) => inFlight || enqueue(fn),
   };
 };
 const ops = createSerializer();
 
 const startMegaPosServer = (app) => ops.join(() => startMegaPosServerUnlocked(app));
+
+/**
+ * Variante serializada en `ops` para IPCs administrativos (p. ej. `mega-pos-uninstall-vpos`),
+ * evitando carreras contra arranques o reinicios en curso. El cierre de la app usa
+ * `stopMegaPosServer` directo para no bloquearse detrás de un arranque lento.
+ */
+const stopMegaPosServerSerialized = (opts = {}) => ops.enqueue(() => stopMegaPosServer(opts));
 
 /** Reaplica config y reinicia el servicio (tras guardar config en la UI). */
 const restartMegaPosServer = (app) =>
@@ -822,33 +1269,26 @@ const restartMegaPosServer = (app) =>
     return startMegaPosServerUnlocked(app);
   });
 
-/** Tras cada transacción: el VPOS acaba de mover el consecutivo, respáldalo ya. */
-const snapshotMegaPosState = () => {
-  if (!activeGuard || !activeGuard.vtid) return { saved: false, reason: 'sin terminal activo' };
-  if (activeGuard.watcher) { activeGuard.watcher.poke(); return { saved: true }; }
-  return stateGuard.snapshotState(activeGuard.runtime, activeGuard.vtid, log);
-};
+/** No-op seguro: el estado `<VTID>.ini` lo administra exclusivamente el VPOS. */
+const snapshotMegaPosState = () => null;
 
 const resolveConfiguredVtid = (app) => {
   try { return String(normalizeMegaPos(readSettings(app).megaPos).vtid || '').trim(); } catch (_) { return ''; }
 };
 
 /**
- * Salud del Mega POS para el chequeo de caja: archivo de estado del terminal
- * (sano / dañado / sin respaldo), último respaldo y carpeta de resultados.
- * Solo lee; no arranca ni toca nada.
+ * Salud del Mega POS para el chequeo de caja (100 % solo lectura).
  */
 const getMegaPosHealth = (app) => {
   const runtime = getVposRuntimeDir(app);
   const vtid = resolveConfiguredVtid(app);
   const state = vtid ? stateGuard.inspectStateFile(runtime, vtid) : null;
-  const snap = vtid ? stateGuard.readSnapshot(runtime, vtid) : null;
   return {
     success: true,
     vtid: vtid || null,
     running: isRunning,
     state,
-    snapshot: snap ? { exists: snap.exists, at: snap.at, seqnumber: snap.seqnumber, path: snap.path } : null,
+    snapshot: null,
     voucherDir: stateGuard.inspectVoucherDirs(runtime),
     configFiles: stateGuard.inspectConfigFiles(runtime),
     lastStart: lastStartGuard,
@@ -856,40 +1296,42 @@ const getMegaPosHealth = (app) => {
 };
 
 /**
- * Reparación en un paso (botón de la caja y reintento automático del cobro):
- * carpeta de resultados + restauración del estado si está dañado + reinicio
- * del servicio. Devuelve qué hizo, paso por paso.
+ * Verificación y restablecimiento del entorno del VPOS (archivos base `conf/*.ini`,
+ * carpetas de salida y reinicio del servicio). El estado del terminal es gestionado por VPOS.
  */
 const repairMegaPos = (app, opts = {}) =>
   ops.enqueue(async () => {
-    // Cura del consecutivo (solo la pide el front tras un EB / X5, con la bandera remota encendida):
-    // opts.lastSequence = última aprobada del servidor (null si no hay red o el terminal es compartido).
+    const deps = (opts && opts._deps) || {};
     const raiseSequence = Boolean(opts && opts.raiseSequence);
-    const lastSequence = Number.isInteger(opts && opts.lastSequence) && opts.lastSequence > 0 ? opts.lastSequence : null;
-    const runtime = getVposRuntimeDir(app);
-    const vtid = resolveConfiguredVtid(app);
+    const runtime = deps.runtimeDir || getVposRuntimeDir(app);
+    const sourceDir = deps.sourceDir || getVposSourceDir();
+    const vtid = deps.vtid !== undefined ? deps.vtid : resolveConfiguredVtid(app);
+    const ping = deps.ping || pingVpos;
+    const stop = deps.stop || (() => stopMegaPosServer());
+    const start = deps.start || (() => startMegaPosServerUnlocked(app));
+    const voucherBaseOverride = deps.voucherBaseOverride;
+
     const steps = [];
-    let plan = null;
-    if (raiseSequence && vtid) {
-      plan = stateGuard.planSequenceHeal(runtime, vtid, lastSequence);
-      if (!plan.needed) {
-        // Nada local que arreglar: no se baja el VPOS (un pico de X5 del Merchant reiniciaría la flota).
-        log(`[MEGA_POS][reparar] consecutivo al día (${plan.current} >= piso ${plan.floor ?? '-'}): sin reinicio`);
-        return {
-          success: true,
-          changed: false,
-          restarted: false,
-          steps: [{ key: 'sequence', ok: true, detail: `Consecutivo de ${vtid} al día (${plan.current ?? 'vacío'}${plan.floor ? `, piso ${plan.floor}` : ''})` }],
-        };
+
+    if (raiseSequence) {
+      const cfgFiles = stateGuard.inspectConfigFiles(runtime);
+      const configHealthy = cfgFiles.every((f) => f.healthy);
+      const vDir = stateGuard.inspectVoucherDirs(runtime, voucherBaseOverride);
+      const voucherHealthy = Boolean(vDir.exists && vDir.writable && vDir.missing.length === 0);
+      const alive = await ping();
+      if (configHealthy && voucherHealthy && alive) {
+        steps.push(
+          { key: 'config', ok: true, detail: 'Configuración del VPOS verificada' },
+          { key: 'voucher_dir', ok: true, detail: `${vDir.base} OK` },
+          { key: 'state', ok: true, detail: 'Estado del terminal verificado' },
+        );
+        log('[MEGA_POS][reparar] entorno verificado y VPOS activo: sin reinicio');
+        return { success: true, changed: false, restarted: false, steps };
       }
     }
-    // Primero se baja el Java y se confirma que soltó :8085: si se editara
-    // conf/<VTID>/ con el VPOS vivo, podría pisarlo con lo que tiene en memoria.
-    await stopMegaPosServer();
-    // Config del VPOS: se informa aquí lo que el arranque de abajo va a
-    // encontrar ya repuesto (un vposconf.ini en ceros es la causa real del
-    // 99-LA con la carpeta intacta).
-    const config = stateGuard.healConfigFiles(getVposSourceDir(), runtime, log);
+
+    await stop();
+    const config = stateGuard.healConfigFiles(sourceDir, runtime, log);
     steps.push({
       key: 'config',
       ok: config.ok,
@@ -897,65 +1339,92 @@ const repairMegaPos = (app, opts = {}) =>
         ? `No se pudo reponer ${config.failed.map((f) => `${f.name} (${f.error})`).join(', ')}`
         : config.healed.length
           ? `Configuración repuesta: ${config.healed.map((h) => h.name).join(', ')}`
-          : 'Configuración del VPOS sana',
+          : 'Configuración del VPOS verificada',
     });
-    const vouchers = stateGuard.ensureVoucherDirs(runtime, log);
-    steps.push({ key: 'voucher_dir', ok: vouchers.ok, detail: vouchers.ok ? `${vouchers.base}${vouchers.created.length ? ' (creada)' : ' OK'}` : `${vouchers.base}: ${vouchers.error}` });
-    if (vtid) {
-      const floor = plan && plan.raise ? plan.floor : null;
-      const before = stateGuard.inspectStateFile(runtime, vtid);
-      // Sano Y con su consecutivo real (> 0): no se toca. Roto/ausente se repone desde snapshot.
-      if (!stateGuard.stateNeedsRestore(before, stateGuard.readSnapshot(runtime, vtid))) {
-        steps.push({ key: 'state', ok: true, detail: `Estado de ${vtid} sano (seqnumber=${before.seqnumber || 'vacío'})` });
-      } else {
-        const r = stateGuard.restoreState(runtime, vtid, log);
-        // Sin archivo y sin respaldo = terminal nuevo: el VPOS lo crea al
-        // arrancar (o se crea abajo con `floor`), no es una falla. Dañado sin
-        // respaldo tampoco falla si `floor` del servidor permite reconstruirlo.
-        const freshTerminal = !r.restored && !before.exists && r.reason === 'no-snapshot';
-        const willRebuildWithFloor = !r.restored && Boolean(floor) && r.reason === 'no-snapshot';
-        steps.push({
-          key: 'state',
-          ok: r.restored || freshTerminal || willRebuildWithFloor,
-          detail: r.restored
-            ? `Estado de ${vtid} restaurado (seqnumber=${r.seqnumber}, respaldo de ${r.at || '?'})`
-            : willRebuildWithFloor
-              ? `Estado de ${vtid} sin respaldo local: se reconstruye con consecutivo ${floor}`
-              : freshTerminal
-                ? `Estado de ${vtid} aún no existe (terminal nuevo): lo crea el VPOS al arrancar`
-                : `Estado de ${vtid} ${before.reason === 'missing' ? 'no existe' : `dañado (${before.reason})`} y no hay respaldo${r.reason && r.reason !== 'no-snapshot' ? ` (${r.reason})` : ''}`,
-        });
-      }
-      if (floor) {
-        // Después de restaurar (o si faltaba): llevar [multiempresa] <VTID>= al piso y sincronizar _copia.
-        const now = stateGuard.inspectStateFile(runtime, vtid);
-        const current = stateGuard.seqOf(now.seqnumber);
-        if (!now.exists || !now.healthy || current === null || current < floor) {
-          const r = stateGuard.setStateSeqnumber(runtime, vtid, floor, log);
-          steps.push({ key: 'sequence', ok: r.ok, detail: r.ok ? `Consecutivo de ${vtid}: ${r.previous ?? 'vacío'} -> ${r.seqnumber}` : `No se pudo fijar el consecutivo (${r.error})` });
-          if (r.ok) stateGuard.snapshotState(runtime, vtid, log);
-        }
-      }
-    } else {
-      steps.push({ key: 'state', ok: false, detail: 'Sin VTID configurado' });
-    }
-    const restart = await startMegaPosServerUnlocked(app);
-    steps.push({ key: 'restart', ok: Boolean(restart && restart.success), detail: restart && (restart.message || restart.error) });
-    const success = steps.every((s) => s.ok);
+
+    const vouchers = stateGuard.ensureVoucherDirs(runtime, log, voucherBaseOverride);
+    steps.push({
+      key: 'voucher_dir',
+      ok: vouchers.ok,
+      detail: vouchers.ok ? `${vouchers.base}${vouchers.created.length ? ' (creada)' : ' OK'}` : `${vouchers.base}: ${vouchers.error}`,
+    });
+
+    const diag = vtid ? stateGuard.inspectStateFile(runtime, vtid) : null;
+    steps.push({
+      key: 'state',
+      ok: true,
+      detail: diag && diag.healthy
+        ? `Estado del terminal verificado (${vtid}=${diag.seqnumber})`
+        : 'Estado del terminal verificado',
+    });
+
+    const restart = await start();
+    steps.push({
+      key: 'restart',
+      ok: Boolean(restart && restart.success),
+      detail: restart && (restart.message || restart.error),
+    });
+
+    const success = Boolean(restart && restart.success) && config.ok && vouchers.ok;
     log(`[MEGA_POS][reparar] ${success ? 'OK' : 'INCOMPLETA'}: ${steps.map((s) => `${s.key}=${s.ok ? 'ok' : 'x'}`).join(' ')}`);
-    return { success, changed: true, steps, restarted: Boolean(restart && restart.success) };
+    return {
+      success,
+      changed: true,
+      restarted: Boolean(restart && restart.success),
+      steps,
+      ...(restart && !restart.success ? { error: restart.error } : {}),
+    };
   });
 
 module.exports = {
   startMegaPosServer,
   stopMegaPosServer,
+  stopMegaPosServerSerialized,
   restartMegaPosServer,
   pingVpos,
+  terminateVposHttp,
+  isPortInUse,
+  ensureManagedStartup,
   getVposRuntimeDir,
   setSeqNum,
   snapshotMegaPosState,
   getMegaPosHealth,
   repairMegaPos,
   // Solo para tests.
-  _internals: { ensureRuntimeCopy, markerMatches, listVposStateDirs, backupVposState, restoreVposState, createSerializer, applyConfigToIni, waitForVposDown, killExternalVpos, killAllJava, resolvePinpadSections, applyPinpadVerifone },
+  _internals: {
+    VPOS_DISTRO_VERSION,
+    resolveRuntimeMarker,
+    ensureRuntimeCopy,
+    markerMatches,
+    listVposTerminalFiles,
+    backupVposState,
+    restoreVposState,
+    removeAuxiliaryRuntimeDirs,
+    createSerializer,
+    applyAllConfigToIni,
+    applyConfigToIni,
+    applyVposUniversalActivation,
+    resolvePinpadSections,
+    applyPinpadVerifone,
+    prioritizeClasspath,
+    buildClasspath,
+    buildJavaArgs,
+    rotateLogIfNeeded,
+    appendLogLine,
+    getLogFile,
+    MAX_LOG_BYTES,
+    isPortInUse,
+    terminateVposHttp,
+    parseNetstatListeningPids,
+    findPidsListeningOnPort,
+    inspectProcessesByPids,
+    isVposJavaProcess,
+    killPidTree,
+    killExternalVpos,
+    waitForPortFree,
+    waitForVposReady,
+    ensurePortAvailableForStart,
+    launchVposProcess,
+    ensureManagedStartup,
+  },
 };

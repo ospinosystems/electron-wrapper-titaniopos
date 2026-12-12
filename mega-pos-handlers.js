@@ -209,8 +209,7 @@ function registerMegaPosHandlers() {
       console.log(
         `[MEGA_POS] <- (tx #${nth}) ${response.status} cod=${response.data && response.data.codRespuesta} en ${Date.now() - tStart}ms`
       );
-      // El VPOS acaba de mover el consecutivo del terminal: respaldarlo ya
-      // (ver mega-pos-state-guard.js), sin esperar a la pasada del vigilante.
+      // Hook post-transacción reservado para compatibilidad.
       try { snapshotMegaPosState(); } catch (_) { /* best-effort */ }
 
       return {
@@ -283,7 +282,7 @@ function registerMegaPosHandlers() {
   // en formato pipe. Es la única fuente confiable para saber si un cobro
   // interrumpido (corte de luz / crash) llegó a aprobarse — el REST 1.0.7 no
   // tiene consulta de última transacción.
-  // Muestra real: 00|APROBADA|22|527|GTGUARA01|145|20260707|114418|
+  // Muestra de formato: 00|APROBADA|22|527|VTERM001|145|20260707|114418|
   //   P-CaribeCredit|C:\voucher\vouchers\000222.txt|928|VES||5552…1771|Otros|
   //   D|noCVM|000007|186763|0073497094|00001251|114|1|Master Debit
   const VOUCHER_BASE = (process.env.TITANIOPOS_VPOS_VOUCHER_DIR || 'C:\\voucher').replace(/[\\/]+$/, '');
@@ -329,7 +328,7 @@ function registerMegaPosHandlers() {
         return { success: false, error: `Sin archivo de control (${file})` };
       }
       // latin1: el VPOS escribe Windows-1252 (igual que sus vouchers); utf8
-      // corrompía los campos de texto con acentos.
+      // distorsionaba los campos de texto con acentos.
       const raw = fs.readFileSync(file, 'latin1');
       const grab = (tag) => {
         const m = raw.match(new RegExp(`<${tag}>([\\s\\S]*?)</${tag}>`));

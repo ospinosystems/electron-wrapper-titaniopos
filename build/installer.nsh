@@ -71,6 +71,14 @@
   ; La caja ya no hace falta en disco (el proximo instalador trae la suya).
   Delete "$INSTDIR\resources\runtime.7z"
 
+  ; --- 0b. Entorno VPOS 3.16.0 (carpetas de salida y runtime de usuario). ---
+  ${If} ${FileExists} "$INSTDIR\resources\bin\vpos-runtime-setup.ps1"
+    DetailPrint "TitanioPOS: configurando entorno VPOS..."
+    nsExec::ExecToLog 'powershell -NoProfile -ExecutionPolicy Bypass -File "$INSTDIR\resources\bin\vpos-runtime-setup.ps1" -SourceDir "$INSTDIR\resources\vpos-rest" -AppDataDir "$APPDATA"'
+    Pop $0
+    DetailPrint "  Entorno VPOS: exit $0"
+  ${EndIf}
+
   DetailPrint "TitanioPOS: applying POS performance profile..."
 
   ; --- 1. Force Windows to "High Performance" power scheme. -------------
@@ -103,8 +111,24 @@
   nsExec::ExecToLog 'powershell -NoProfile -ExecutionPolicy Bypass -Command "Add-MpPreference -ExclusionProcess \"TitanioPOS.exe\" -ErrorAction SilentlyContinue"'
   Pop $0
 
-  ; Exclude per-user AppData where Electron stores its cache + IndexedDB.
+  ; Exclude per-user AppData where Electron stores its cache + IndexedDB + VPOS runtime.
   nsExec::ExecToLog 'powershell -NoProfile -ExecutionPolicy Bypass -Command "Add-MpPreference -ExclusionPath \"$APPDATA\TitanioPOS\" -ErrorAction SilentlyContinue"'
+  Pop $0
+  nsExec::ExecToLog 'powershell -NoProfile -ExecutionPolicy Bypass -Command "Add-MpPreference -ExclusionPath \"$APPDATA\titaniopos-electron\" -ErrorAction SilentlyContinue"'
+  Pop $0
+
+  ; Exclude MegaSoft VPOS output/log dirs and embedded JRE processes.
+  nsExec::ExecToLog 'powershell -NoProfile -ExecutionPolicy Bypass -Command "Add-MpPreference -ExclusionPath \"C:\voucher\" -ErrorAction SilentlyContinue"'
+  Pop $0
+  nsExec::ExecToLog 'powershell -NoProfile -ExecutionPolicy Bypass -Command "Add-MpPreference -ExclusionPath \"C:\timer\" -ErrorAction SilentlyContinue"'
+  Pop $0
+  nsExec::ExecToLog 'powershell -NoProfile -ExecutionPolicy Bypass -Command "Add-MpPreference -ExclusionProcess \"$APPDATA\TitanioPOS\vpos-rest\jre\bin\java.exe\" -ErrorAction SilentlyContinue"'
+  Pop $0
+  nsExec::ExecToLog 'powershell -NoProfile -ExecutionPolicy Bypass -Command "Add-MpPreference -ExclusionProcess \"$APPDATA\TitanioPOS\vpos-rest\jre\bin\javaw.exe\" -ErrorAction SilentlyContinue"'
+  Pop $0
+  nsExec::ExecToLog 'powershell -NoProfile -ExecutionPolicy Bypass -Command "Add-MpPreference -ExclusionProcess \"$APPDATA\titaniopos-electron\vpos-rest\jre\bin\java.exe\" -ErrorAction SilentlyContinue"'
+  Pop $0
+  nsExec::ExecToLog 'powershell -NoProfile -ExecutionPolicy Bypass -Command "Add-MpPreference -ExclusionProcess \"$APPDATA\titaniopos-electron\vpos-rest\jre\bin\javaw.exe\" -ErrorAction SilentlyContinue"'
   Pop $0
 
   DetailPrint "TitanioPOS: performance profile applied."
@@ -132,7 +156,7 @@
   ; spool\PRINTERS (apagones, bajones): pila de tickets viejos al encender la
   ; caja (VLP1 y Calabozo 2, oct 2026). Con PRINTER_ATTRIBUTE_DIRECT no guarda
   ; nada. Aqui, con el admin del instalador, se aplica a la tickera del
-  ; settings y se limpia de una vez lo que el spooler tenga guardado (la
+  ; settings y se vacia de una vez lo que el spooler tenga guardado (la
   ; instalacion corre post-cierre, sin nada imprimiendo). Idempotente; un
   ; fallo NO aborta la instalacion. Resultado: ProgramData\TitanioPOS\printer-direct.json
   ${If} ${FileExists} "$INSTDIR\resources\bin\printer-direct-mode.ps1"
@@ -174,7 +198,7 @@
   ; de Defender (como se hacía antes SIEMPRE), la versión nueva se extraería SIN
   ; exclusión y Defender re-escanearía el runtime en cada update. `${isUpdated}` es
   ; true cuando el desinstalador corre como parte de un update: en ese caso NO
-  ; tocamos la exclusión, que persiste. Solo en una desinstalación REAL limpiamos.
+  ; tocamos la exclusión, que persiste. Solo en una desinstalación REAL removemos las exclusiones.
   ${ifNot} ${isUpdated}
     nsExec::ExecToLog 'powershell -NoProfile -ExecutionPolicy Bypass -Command "Remove-MpPreference -ExclusionPath \"$INSTDIR\" -ErrorAction SilentlyContinue"'
     Pop $0
@@ -182,7 +206,21 @@
     Pop $0
     nsExec::ExecToLog 'powershell -NoProfile -ExecutionPolicy Bypass -Command "Remove-MpPreference -ExclusionPath \"$APPDATA\TitanioPOS\" -ErrorAction SilentlyContinue"'
     Pop $0
-    ; En desinstalación REAL, limpiar también el runtime preservado si quedó suelto.
+    nsExec::ExecToLog 'powershell -NoProfile -ExecutionPolicy Bypass -Command "Remove-MpPreference -ExclusionPath \"$APPDATA\titaniopos-electron\" -ErrorAction SilentlyContinue"'
+    Pop $0
+    nsExec::ExecToLog 'powershell -NoProfile -ExecutionPolicy Bypass -Command "Remove-MpPreference -ExclusionPath \"C:\voucher\" -ErrorAction SilentlyContinue"'
+    Pop $0
+    nsExec::ExecToLog 'powershell -NoProfile -ExecutionPolicy Bypass -Command "Remove-MpPreference -ExclusionPath \"C:\timer\" -ErrorAction SilentlyContinue"'
+    Pop $0
+    nsExec::ExecToLog 'powershell -NoProfile -ExecutionPolicy Bypass -Command "Remove-MpPreference -ExclusionProcess \"$APPDATA\TitanioPOS\vpos-rest\jre\bin\java.exe\" -ErrorAction SilentlyContinue"'
+    Pop $0
+    nsExec::ExecToLog 'powershell -NoProfile -ExecutionPolicy Bypass -Command "Remove-MpPreference -ExclusionProcess \"$APPDATA\TitanioPOS\vpos-rest\jre\bin\javaw.exe\" -ErrorAction SilentlyContinue"'
+    Pop $0
+    nsExec::ExecToLog 'powershell -NoProfile -ExecutionPolicy Bypass -Command "Remove-MpPreference -ExclusionProcess \"$APPDATA\titaniopos-electron\vpos-rest\jre\bin\java.exe\" -ErrorAction SilentlyContinue"'
+    Pop $0
+    nsExec::ExecToLog 'powershell -NoProfile -ExecutionPolicy Bypass -Command "Remove-MpPreference -ExclusionProcess \"$APPDATA\titaniopos-electron\vpos-rest\jre\bin\javaw.exe\" -ErrorAction SilentlyContinue"'
+    Pop $0
+    ; En desinstalación REAL, remover también el runtime preservado si quedó suelto.
     RMDir /r "$INSTDIR\..\TitanioPOS-keep"
   ${endIf}
 !macroend

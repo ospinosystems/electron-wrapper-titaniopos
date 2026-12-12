@@ -144,7 +144,7 @@ const { registerPrinterHandlers } = require('./printer-handlers');
 const { registerFiscalHandlers } = require('./fiscal-handlers');
 const { registerPinpadHandlers } = require('./pinpad-handlers');
 const { registerMegaPosHandlers } = require('./mega-pos-handlers');
-const { startMegaPosServer, stopMegaPosServer, restartMegaPosServer, getVposRuntimeDir, setSeqNum, getMegaPosHealth, repairMegaPos } = require('./mega-pos-manager');
+const { startMegaPosServer, stopMegaPosServer, stopMegaPosServerSerialized, restartMegaPosServer, ensureManagedStartup, getVposRuntimeDir, setSeqNum, getMegaPosHealth, repairMegaPos } = require('./mega-pos-manager');
 const { registerCajaConfigHandlers } = require('./caja-config-handlers');
 const { registerPrintShareHandlers, maybeStartPrintShareServer } = require('./print-share');
 const { registerRemoteSupportHandlers, startRemoteSupportIfEnabled } = require('./remote-support-handlers');
@@ -1210,15 +1210,34 @@ let viewCheckWasManual = false;
 let viewRestartTimer = null;
 let lastProgressPushAt = 0;
 
+let appShutdownDone = false;
+let appShutdownPromise = null;
+function shutdownBackgroundServers() {
+  if (!appShutdownPromise) {
+    try { stopFiscalServer(); } catch (_) {}
+    try { stopFrontendServer(); } catch (_) {}
+    appShutdownPromise = Promise.race([
+      stopMegaPosServer().catch(() => {}),
+      new Promise((r) => setTimeout(r, 3000)),
+    ]).finally(() => {
+      appShutdownDone = true;
+    });
+  }
+  return appShutdownPromise;
+}
+
 // Reinicio para aplicar una vista. app.exit() NO dispara before-quit/
 // window-all-closed: hay que matar el Next hijo explícitamente (si no, node.exe
 // huérfano por reinicio en vistas standalone). Y OJO con el updater del SHELL:
 // app.exit(0) SÍ emite 'quit' → autoInstallOnAppQuit lanzaría el NSIS silencioso
 // SIN relanzar, compitiendo con app.relaunch() → caja cerrada a mitad de jornada.
-function relaunchToApplyView(reason) {
+let viewRelaunchInProgress = false;
+async function relaunchToApplyView(reason) {
+  if (viewRelaunchInProgress) return;
+  viewRelaunchInProgress = true;
   console.log(`[VIEW] relanzando la app para aplicar la vista (${reason})`);
   if (viewRestartTimer) { clearTimeout(viewRestartTimer); viewRestartTimer = null; }
-  try { stopFrontendServer(); } catch (_) {}
+  try { await shutdownBackgroundServers(); } catch (_) {}
   try {
     if (updaterState.phase === 'done') {
       // Shell descargado pendiente: instalarlo EN este reinicio (silencioso y
@@ -1765,6 +1784,7 @@ function setupAutoUpdater() {
       // autoInstallOnAppQuit ya cubre el caso de que alguien cierre antes.
       console.log('[UPDATER] Update obligatorio: instalando sin preguntar.');
       updaterForced = false;
+      try { await shutdownBackgroundServers(); } catch (_) {}
       autoUpdater.quitAndInstall(false, true);
       return;
     }
@@ -1780,6 +1800,7 @@ function setupAutoUpdater() {
       cancelId: 1,
     });
     if (response === 0) {
+      try { await shutdownBackgroundServers(); } catch (_) {}
       autoUpdater.quitAndInstall(false, true);
     }
   });
@@ -1793,8 +1814,9 @@ function setupAutoUpdater() {
   if (updaterPeriodicTimer) { clearInterval(updaterPeriodicTimer); updaterPeriodicTimer = null; }
 
   // Permite al renderer disparar el reinicio + instalación desde el banner UI.
-  ipcMain.handle('updater:quit-and-install', () => {
+  ipcMain.handle('updater:quit-and-install', async () => {
     try {
+      await shutdownBackgroundServers();
       autoUpdater.quitAndInstall(false, true);
       return { success: true };
     } catch (err) {
@@ -4021,9 +4043,7 @@ app.whenReady().then(() => {
     }
   });
 
-  // Salud del Mega POS (solo lectura): estado del terminal conf/<VTID>/<VTID>.ini
-  // (sano/dañado), último respaldo propio y carpeta de resultados (C:oucher).
-  // Lo lee el chequeo de caja. Ver mega-pos-state-guard.js.
+  // Estado del Mega POS (solo lectura): archivo del terminal y carpeta de resultados.
   ipcMain.handle('mega-pos-health', async () => {
     try {
       return getMegaPosHealth(app);
@@ -4033,15 +4053,11 @@ app.whenReady().then(() => {
     }
   });
 
-  // Reparación en un paso: carpeta de resultados + restaurar el estado del
-  // terminal si está dañado + reiniciar el servicio. La dispara el botón de la
-  // caja y el cobro cuando el VPOS responde un error de configuración
-  // (EB / 99-LA), una vez, antes de dejar al cajero acumulando rechazados.
+  // Verificación y restablecimiento del entorno local VPOS (configuración, carpetas y servicio).
   ipcMain.handle('mega-pos-repair', async (_e, opts = {}) => {
     try {
-      // opts.raiseSequence / opts.lastSequence: cura del consecutivo tras EB / X5 (ver repairMegaPos).
       const r = await repairMegaPos(app, opts && typeof opts === 'object' ? opts : {});
-      console.log('🟣 [MEGA_POS] Reparación:', r && r.steps ? r.steps.map((s) => `${s.key}=${s.ok ? 'ok' : 'x'}`).join(' ') : r);
+      console.log('🟣 [MEGA_POS] Verificación:', r && r.steps ? r.steps.map((s) => `${s.key}=${s.ok ? 'ok' : 'x'}`).join(' ') : r);
       return r;
     } catch (error) {
       console.error('❌ [MEGA_POS] repair:', error);
@@ -4049,95 +4065,41 @@ app.whenReady().then(() => {
     }
   });
 
-  // Fija [SeqNum] seqnum en el vposconf.ini runtime y reinicia el servicio para
-  // que el VPOS lo tome. Operación de soporte (realinear la secuencia con el
-  // Merchant). No se persiste en el settings: es un ajuste puntual.
-  ipcMain.handle('mega-pos-set-seqnum', async (_e, value) => {
+  // La secuencia de transacciones es gestionada directamente por el componente VPOS.
+  ipcMain.handle('mega-pos-set-seqnum', async () => {
     try {
-      const r = await setSeqNum(getVposRuntimeDir(app), value);
-      if (!r.success) return r;
-      // Reiniciar para que el VPOS relea el ini con la nueva secuencia.
-      const restart = await restartMegaPosServer(app);
-      return { ...r, restarted: Boolean(restart && restart.success), restartMessage: restart && (restart.message || restart.error) };
+      return await setSeqNum();
     } catch (error) {
       console.error('❌ [MEGA_POS] set-seqnum:', error);
       return { success: false, error: error.message };
     }
   });
 
-  // Instala la VPOS (procedimiento oficial Megasoft) ELEVADO (UAC): registra el
-  // autoarranque en Startup y configura las rutas. Antes detiene la instancia
-  // gestionada por la app y después la vuelve a arrancar para quedar como único
-  // dueño del servicio en :8085 (startMegaPosServer mata instancias externas).
-  ipcMain.handle('mega-pos-install-vpos', async () => {
-    try {
-      const runtimeDir = getVposRuntimeDir(app);
-      const bat = path.join(runtimeDir, 'InstalacionVPOSREST.bat');
-      if (!fs.existsSync(bat)) {
-        return { success: false, error: 'No se encontró InstalacionVPOSREST.bat. Reinicia el servicio primero para generar la copia runtime.' };
-      }
-      stopMegaPosServer();
-      const { execFile } = require('child_process');
-      const psCmd = `Start-Process -Verb RunAs -Wait -WindowStyle Hidden -WorkingDirectory '${runtimeDir.replace(/'/g, "''")}' -FilePath 'cmd.exe' -ArgumentList '/c','\"${bat.replace(/'/g, "''")}\"'`;
-      const ran = await new Promise((resolve) => {
-        execFile('powershell', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-Command', psCmd], { timeout: 300000, windowsHide: true }, (error) => {
-          if (error && error.killed) return resolve({ success: false, error: 'La instalación no respondió a tiempo (¿el .bat quedó esperando una tecla, o el permiso de administrador sin responder?).' });
-          if (error) return resolve({ success: false, error: 'No se pudo instalar (¿se canceló el permiso de administrador?).' });
-          resolve({ success: true });
-        });
-      });
-      if (!ran.success) { restartMegaPosServer(app).catch(() => {}); return ran; }
-      // La app vuelve a ser dueña del servicio (mata la instancia del autostart y arranca la suya).
-      const restart = await restartMegaPosServer(app);
-      return { success: true, message: 'VPOS instalada (autoarranque registrado).', restarted: Boolean(restart && restart.success) };
-    } catch (error) {
-      console.error('❌ [MEGA_POS] install-vpos:', error);
-      restartMegaPosServer(app).catch(() => {});
-      return { success: false, error: error.message };
-    }
-  });
+  // El servicio local VPOS es gestionado automáticamente por TitanioPos.
+  ipcMain.handle('mega-pos-install-vpos', async () => ({
+    success: false,
+    error: 'El servicio local VPOS es gestionado automáticamente por TitanioPos.',
+  }));
 
-  // Desinstala la VPOS ELEVADO (UAC): detiene el servicio y quita el
-  // autoarranque de Startup. Se replica el EFECTO del DesinstalacionVPOSREST.bat
-  // (taskkill javaw + quitar el VBS de autostart) sin correr el .bat original,
-  // que trae un `pause` interactivo y un `del` sobre TODA la carpeta Startup.
+  // Detiene el servicio local VPOS y asegura que el arranque quede gestionado por TitanioPos.
   ipcMain.handle('mega-pos-uninstall-vpos', async () => {
     try {
-      stopMegaPosServer();
-      const { execFile } = require('child_process');
-      // El comando va a un .ps1 temporal (mismo patrón que el soporte remoto):
-      // pasarlo inline por -ArgumentList '-Command','...' rompía el quoting —
-      // la ruta con comillas dobles y espacios ($env:APPDATA\...\Start Menu\...)
-      // dejaba a la powershell ELEVADA con un comando incompleto, esperando
-      // input en una ventana oculta. Con -Wait, el handle no resolvía nunca y
-      // el botón "Desinstalar VPOS" se quedaba cargando para siempre.
-      const script = [
-        "$ErrorActionPreference='SilentlyContinue'",
-        'taskkill /F /IM javaw.exe',
-        'taskkill /F /IM java.exe',
-        'Remove-Item -Force -ErrorAction SilentlyContinue (Join-Path $env:APPDATA \'Microsoft\\Windows\\Start Menu\\Programs\\Startup\\VposREST.vbs\')',
-        'exit 0',
-      ].join('\n');
-      const ps1 = path.join(app.getPath('temp'), `vpos-uninstall-${script.length}.ps1`);
-      try {
-        fs.writeFileSync(ps1, script, 'utf8');
-      } catch (e) {
-        return { success: false, error: 'No se pudo preparar la desinstalación: ' + e.message };
+      const stopRes = await stopMegaPosServerSerialized();
+      const vbsRes = ensureManagedStartup();
+      if (stopRes && !stopRes.stopped) {
+        return {
+          success: false,
+          error: 'No se pudo liberar el puerto 8085 (puede estar ocupado por otro proceso).',
+          startupRemoved: Boolean(vbsRes && vbsRes.removed),
+        };
       }
-      const outer = `Start-Process -Verb RunAs -Wait -WindowStyle Hidden powershell -ArgumentList '-NoProfile','-ExecutionPolicy','Bypass','-File','${ps1.replace(/'/g, "''")}'`;
-      // timeout: aunque el quoting ya no cuelga, un UAC sin responder dejaría
-      // el -Wait colgado. Preferimos fallar con mensaje a congelar la UI.
-      const ran = await new Promise((resolve) => {
-        execFile('powershell', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-Command', outer], { timeout: 120000, windowsHide: true }, (error) => {
-          try { fs.unlinkSync(ps1); } catch (_) { /* ignore */ }
-          if (error && error.killed) return resolve({ success: false, error: 'La desinstalación no respondió a tiempo (¿quedó el permiso de administrador sin responder?).' });
-          if (error) return resolve({ success: false, error: 'No se pudo desinstalar (¿se canceló el permiso de administrador?).' });
-          resolve({ success: true });
-        });
-      });
-      return ran.success
-        ? { success: true, message: 'VPOS desinstalada (servicio detenido y autoarranque quitado).' }
-        : ran;
+      return {
+        success: true,
+        message: vbsRes && vbsRes.removed
+          ? 'Servicio VPOS detenido y arranque centralizado en TitanioPos.'
+          : 'Servicio VPOS detenido.',
+        startupRemoved: Boolean(vbsRes && vbsRes.removed),
+      };
     } catch (error) {
       console.error('❌ [MEGA_POS] uninstall-vpos:', error);
       return { success: false, error: error.message };
@@ -4299,7 +4261,8 @@ app.whenReady().then(() => {
       const target = MAP[key];
       if (!target) return { success: false, error: 'Archivo no permitido.' };
       if (!fs.existsSync(target)) return { success: false, error: 'El archivo aún no existe (arranca el VPOS primero).', path: target };
-      const content = fs.readFileSync(target, 'utf8');
+      const encoding = key === 'vtidstate' ? 'latin1' : 'utf8';
+      const content = fs.readFileSync(target, encoding);
       return { success: true, path: target, content };
     } catch (error) {
       return { success: false, error: error.message };
@@ -4358,26 +4321,25 @@ app.whenReady().then(() => {
 });
 
 app.on('window-all-closed', () => {
-  // Stop fiscal server before quitting
-  stopFiscalServer();
-  stopMegaPosServer();
-  stopFrontendServer();
-
+  const done = shutdownBackgroundServers();
   if (process.platform !== 'darwin') {
-    app.quit();
-    // Red de seguridad anti-ZOMBI: si en 1.5s el proceso no salió (algún hijo
-    // mantiene vivo el event loop), forzamos la salida para liberar el lock de
-    // instancia única. Sin esto, un proceso sin ventana se queda colgado y la
-    // próxima apertura "no abre".
-    setTimeout(() => { try { app.exit(0); } catch (_) {} }, 1500);
+    done.finally(() => {
+      app.quit();
+      // Red de seguridad anti-ZOMBI: si en 1.5s el proceso no salió (algún hijo
+      // mantiene vivo el event loop), forzamos la salida para liberar el lock de
+      // instancia única.
+      setTimeout(() => { try { app.exit(0); } catch (_) {} }, 1500);
+    });
   }
 });
 
-app.on('before-quit', () => {
-  // Ensure fiscal server is stopped
-  stopFiscalServer();
-  stopMegaPosServer();
-  stopFrontendServer();
+app.on('before-quit', (event) => {
+  if (!appShutdownDone) {
+    event.preventDefault();
+    shutdownBackgroundServers().finally(() => {
+      app.quit();
+    });
+  }
 });
 
 app.on('activate', () => {
