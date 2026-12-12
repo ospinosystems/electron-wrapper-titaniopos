@@ -1400,24 +1400,30 @@ ipcMain.handle('maintenance:clear-all-caches', async () => {
 });
 
 // Auto-actualización: descarga e instalación solo con confirmación (o al cerrar la app)
-// Debe coincidir con build.publish en package.json (solo para mensajes de error)
-const UPDATER_GITHUB_REPO = 'ospinosystems/electron-wrapper-titaniopos';
+// Debe coincidir con build.publish[0].url en package.json (solo para mensajes de error)
+const UPDATER_FEED_URL = 'https://updates.titanio-pos.com/electron';
 
 let updateCheckRequestedByUser = false;
 
 function formatUpdaterErrorForUser(err) {
   const raw = err && err.message ? String(err.message) : String(err);
   console.error('[UPDATER] Detalle técnico:', err);
-  if (/404|Not Found|releases\.atom|HtmlError/i.test(raw)) {
+  if (/404|Not Found|latest\.yml|HtmlError/i.test(raw)) {
     return [
-      'GitHub respondió “no encontrado” (404) al leer la lista de versiones.',
+      'No se pudo obtener la información de versiones desde el servidor de actualizaciones (404).',
       '',
-      'Causas habituales:',
-      '• El repositorio es privado. La app instalada no envía token; los releases tienen que ser accesibles sin login (repo público o releases en un repo público).',
-      '• Aún no hay ningún release publicado en GitHub.',
-      '• El nombre del repo en package.json no coincide con el real.',
+      'Verifica la conexión a internet o intenta nuevamente en unos minutos.',
       '',
-      `Repo configurado: ${UPDATER_GITHUB_REPO}`,
+      `Servidor configurado: ${UPDATER_FEED_URL}`,
+    ].join('\n');
+  }
+  if (/ENOTFOUND|ECONNREFUSED|ETIMEDOUT|EAI_AGAIN|ERR_NAME_NOT_RESOLVED|ERR_INTERNET_DISCONNECTED/i.test(raw)) {
+    return [
+      'No se pudo conectar con el servidor de actualizaciones.',
+      '',
+      'Verifica la conexión a internet de esta caja e intenta nuevamente.',
+      '',
+      `Servidor configurado: ${UPDATER_FEED_URL}`,
     ].join('\n');
   }
   return raw.length > 800 ? `${raw.slice(0, 800)}…` : raw;

@@ -119,6 +119,10 @@
     },
     "publish": [
       {
+        "provider": "generic",
+        "url": "https://updates.titanio-pos.com/electron"
+      },
+      {
         "provider": "github",
         "owner": "ospinosystems",
         "repo": "electron-wrapper-titaniopos",
@@ -145,7 +149,7 @@
       "signAndEditExecutable": true
     },
     "nsis": {
-      "artifactName": "TitanioPOS-Setup.${ext}",
+      "artifactName": "TitanioPOS-Setup-${version}.${ext}",
       "shortcutName": "TitanioPOS",
       "uninstallDisplayName": "TitanioPOS",
       "installerIcon": "icon.ico",
@@ -158,7 +162,7 @@
       "include": "build/installer.nsh"
     },
     "portable": {
-      "artifactName": "TitanioPOS-Portable.${ext}"
+      "artifactName": "TitanioPOS-Portable-${version}.${ext}"
     },
     "forceCodeSigning": false
   }

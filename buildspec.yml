@@ -19,7 +19,8 @@ version: 0.2
 # de electron-builder lo pide con target = HEAD de main).
 #
 # Variables que inyecta el proyecto CodeBuild (ver lib/electron-ci.ts):
-#   Texto plano : TITANIOPOS_URL, TITANIOPOS_OPEN_DEVTOOLS_ON_START
+#   Texto plano : TITANIOPOS_URL, TITANIOPOS_OPEN_DEVTOOLS_ON_START,
+#                 UPDATES_BUCKET, UPDATES_CF_DIST_ID
 #   Secrets Mgr : GH_TOKEN, TITANIOPOS_JWT_SECRET, TITANIOPOS_DEVTOOLS_PASSWORD
 #                 (secreto `titanio-pos/electron-ci`)
 
@@ -139,15 +140,15 @@ phases:
 
   post_build:
     commands:
-      # ── ZIP del servidor fiscal standalone -> asset del mismo release ───────
-      # Antes lo hacía release-fiscal-standalone.yml, colgado del push del tag.
-      # Como ya no se pushea el tag desde git, ese workflow no se dispararía
-      # nunca: el empaquetado se trae acá para no perder el adjunto.
+      # ── ZIP del servidor fiscal standalone + publicación a S3 / CloudFront ──
+      # Sube primero los artefactos versionados inmutables, luego la copia fija
+      # de descarga directa y al final latest.yml (switchover atómico), seguido
+      # de la invalidación en CloudFront.
       - |
         & {
         $ErrorActionPreference = 'Stop'
         if ($env:CODEBUILD_BUILD_SUCCEEDING -ne '1') {
-          Write-Host 'Build fallida: se omite el ZIP fiscal standalone.'
+          Write-Host 'Build fallida: se omite empaquetado standalone y publicacion a S3.'
           exit 0
         }
         $target = "$env:NODE_DIR\node-$env:NODE_VERSION-win-x64"
@@ -155,8 +156,84 @@ phases:
 
         $version = (Get-Content "$env:TEMP\ci-version.txt" -Raw).Trim()
         node standalone-fiscal/package-standalone.js
+        if ($LASTEXITCODE -ne 0) { throw "package-standalone.js fallo con codigo $LASTEXITCODE" }
         $zip = Get-ChildItem dist-standalone\*.zip | Select-Object -First 1
         if (-not $zip) { throw 'No se genero el ZIP del servidor fiscal standalone' }
+
+        if ([string]::IsNullOrWhiteSpace($env:UPDATES_BUCKET)) {
+          Write-Host 'UPDATES_BUCKET no definido: se omite publicacion a S3/CloudFront.'
+          exit 0
+        }
+
+        $awsCmd = Get-Command aws -ErrorAction SilentlyContinue
+        $aws = if ($awsCmd) { $awsCmd.Source } else { 'C:\Program Files\Amazon\AWSCLIV2\aws.exe' }
+        if (-not (Test-Path -LiteralPath $aws)) {
+          throw "AWS CLI no encontrado en PATH ni en $aws"
+        }
+
+        $bucket = $env:UPDATES_BUCKET.Trim()
+        $latestYml = "dist\latest.yml"
+        $setupExe = "dist\TitanioPOS-Setup-$version.exe"
+        $setupBlockmap = "dist\TitanioPOS-Setup-$version.exe.blockmap"
+        $portableExe = "dist\TitanioPOS-Portable-$version.exe"
+
+        foreach ($artifact in @($latestYml, $setupExe, $setupBlockmap, $portableExe, $zip.FullName)) {
+          if (-not (Test-Path -LiteralPath $artifact -PathType Leaf)) {
+            throw "Artefacto requerido no encontrado: $artifact"
+          }
+        }
+
+        $immutableCache = 'public, max-age=31536000, immutable'
+        $noCache = 'no-cache, no-store, must-revalidate'
+
+        Write-Host "Subiendo artefactos versionados v$version a s3://$bucket/electron/ ..."
+        & $aws s3 cp $setupExe "s3://$bucket/electron/TitanioPOS-Setup-$version.exe" --cache-control $immutableCache
+        if ($LASTEXITCODE -ne 0) { throw "aws s3 cp Setup-$version fallo con codigo $LASTEXITCODE" }
+
+        & $aws s3 cp $setupBlockmap "s3://$bucket/electron/TitanioPOS-Setup-$version.exe.blockmap" --cache-control $immutableCache
+        if ($LASTEXITCODE -ne 0) { throw "aws s3 cp blockmap-$version fallo con codigo $LASTEXITCODE" }
+
+        & $aws s3 cp $portableExe "s3://$bucket/electron/TitanioPOS-Portable-$version.exe" --cache-control $immutableCache
+        if ($LASTEXITCODE -ne 0) { throw "aws s3 cp Portable-$version fallo con codigo $LASTEXITCODE" }
+
+        & $aws s3 cp $zip.FullName "s3://$bucket/electron/$($zip.Name)" --cache-control $immutableCache
+        if ($LASTEXITCODE -ne 0) { throw "aws s3 cp $($zip.Name) fallo con codigo $LASTEXITCODE" }
+
+        Write-Host "Actualizando instalador directo TitanioPOS-Setup.exe ..."
+        & $aws s3 cp $setupExe "s3://$bucket/electron/TitanioPOS-Setup.exe" --cache-control $noCache
+        if ($LASTEXITCODE -ne 0) { throw "aws s3 cp TitanioPOS-Setup.exe fallo con codigo $LASTEXITCODE" }
+
+        Write-Host "Publicando latest.yml (switchover atomico) ..."
+        & $aws s3 cp $latestYml "s3://$bucket/electron/latest.yml" --cache-control $noCache --content-type "text/yaml"
+        if ($LASTEXITCODE -ne 0) { throw "aws s3 cp latest.yml fallo con codigo $LASTEXITCODE" }
+
+        if (-not [string]::IsNullOrWhiteSpace($env:UPDATES_CF_DIST_ID)) {
+          Write-Host "Invalidando CloudFront ($env:UPDATES_CF_DIST_ID) ..."
+          & $aws cloudfront create-invalidation --distribution-id $env:UPDATES_CF_DIST_ID --paths "/electron/latest.yml" "/electron/TitanioPOS-Setup.exe"
+          if ($LASTEXITCODE -ne 0) { throw "cloudfront create-invalidation fallo con codigo $LASTEXITCODE" }
+        } else {
+          Write-Host 'UPDATES_CF_DIST_ID no definido: se omite invalidacion de CloudFront.'
+        }
+        Write-Host "Publicacion a S3/CloudFront completada para v$version"
+        }
+
+      # ── Adjuntar ZIP fiscal standalone al GitHub Release (versión puente) ───
+      # Se ejecuta solo mientras GH_REPO y GH_TOKEN estén configurados.
+      - |
+        & {
+        $ErrorActionPreference = 'Stop'
+        if ($env:CODEBUILD_BUILD_SUCCEEDING -ne '1') {
+          Write-Host 'Build fallida: se omite adjunto a GitHub Release.'
+          exit 0
+        }
+        if ([string]::IsNullOrWhiteSpace($env:GH_REPO) -or [string]::IsNullOrWhiteSpace($env:GH_TOKEN)) {
+          Write-Host 'GH_REPO/GH_TOKEN no definidos: se omite adjunto a GitHub Release.'
+          exit 0
+        }
+
+        $version = (Get-Content "$env:TEMP\ci-version.txt" -Raw).Trim()
+        $zip = Get-ChildItem dist-standalone\*.zip | Select-Object -First 1
+        if (-not $zip) { throw 'No se encontro el ZIP del servidor fiscal standalone para adjuntar al release' }
 
         $hdr = @{
           Authorization = "Bearer $env:GH_TOKEN"
